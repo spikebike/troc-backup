@@ -1573,6 +1573,13 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		Verbose:           verbose,
 	}
 
+	for _, b := range strings.Split(*bootFlag, ",") {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			initOpts.BootstrapPeers = append(initOpts.BootstrapPeers, trimmed)
+		}
+	}
+	initOpts.DHTProtocolPrefix = *prefixFlag
+
 	var p *wizard.Prompter
 	wizardGeneratedMnemonic := false
 
@@ -1605,6 +1612,12 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 			StandaloneSet: standaloneSet,
 			HostKey:       hostKey,
 			ServerTarget:  serverTarget,
+			ExpectedPQKey: *pqKeyFlag,
+			ProbeServer: func(target string) (*client.ServerProbeResult, error) {
+				probeCtx, probeCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer probeCancel()
+				return client.ProbeServer(probeCtx, target, initOpts.BootstrapPeers, initOpts.DHTProtocolPrefix)
+			},
 		})
 		if err != nil {
 			log.Fatalf("Client setup failed: %v", err)
@@ -1616,6 +1629,7 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		initOpts.Mnemonic = wOut.Mnemonic
 		initOpts.HostName = wOut.HostName
 		initOpts.ServerTarget = wOut.ServerTarget
+		initOpts.PreverifiedProbe = wOut.VerifiedProbe
 		initOpts.BackupDirectories = wOut.BackupDirectories
 		initOpts.ExcludeCaches = wOut.ExcludeCaches
 		initOpts.GlobalExcludes = wOut.GlobalExcludes
@@ -1625,14 +1639,7 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		initOpts.KeepAll = wOut.KeepAll
 	}
 
-	for _, b := range strings.Split(*bootFlag, ",") {
-		if trimmed := strings.TrimSpace(b); trimmed != "" {
-			initOpts.BootstrapPeers = append(initOpts.BootstrapPeers, trimmed)
-		}
-	}
-	initOpts.DHTProtocolPrefix = *prefixFlag
-
-	if !*autoYes {
+	if !*autoYes && initOpts.PreverifiedProbe == nil {
 		initOpts.ConfirmTrust = func(probe *client.ServerProbeResult) bool {
 			p.Println("\n=== Server Identity Discovered ===")
 			p.Printf("  Address:               %s\n", probe.DialAddress)

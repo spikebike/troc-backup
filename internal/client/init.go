@@ -152,6 +152,36 @@ func ProbeServerIdentity(
 	}, nil
 }
 
+// ProbeServer connects to serverTarget using a short-lived ephemeral client
+// identity and returns the server's verified P-384 + ML-DSA-87 identity for
+// upfront reachability and TOFU verification before generating a client phrase.
+func ProbeServer(ctx context.Context, serverTarget string, bootstrapPeers []string, dhtProtocolPrefix string) (*ServerProbeResult, error) {
+	ephemeralMnemonic, err := crypto.GenerateMnemonic()
+	if err != nil {
+		return nil, fmt.Errorf("generate ephemeral probe identity: %w", err)
+	}
+	ephemeralID, err := crypto.DeriveIdentity(ephemeralMnemonic, false)
+	if err != nil {
+		return nil, fmt.Errorf("derive ephemeral probe identity: %w", err)
+	}
+	rm, err := p2p.NewClientResourceManager(2)
+	if err != nil {
+		return nil, fmt.Errorf("init probe resource manager: %w", err)
+	}
+	p2pHost, err := libp2p.New(
+		libp2p.Identity(ephemeralID.Libp2pPrivKey),
+		libp2p.NoListenAddrs,
+		p2p.TLSOnlySecurity(),
+		libp2p.ResourceManager(rm),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("start libp2p probe host: %w", err)
+	}
+	defer p2pHost.Close()
+
+	return ProbeServerIdentity(ctx, p2pHost, ephemeralID, serverTarget, bootstrapPeers, dhtProtocolPrefix)
+}
+
 // probePeerIDOverTCP performs a libp2p multistream + TLS 1.3 handshake to learn
 // the server's cryptographically signed PeerID from a plain host:port.
 func probePeerIDOverTCP(ctx context.Context, hostPort string, localID *crypto.DerivedIdentity) (peer.ID, error) {
@@ -648,6 +678,10 @@ type InitOptions struct {
 	// client.yaml or trusting the server. Return true to accept and pin.
 	// If nil, trust is accepted automatically (e.g. -yes mode).
 	ConfirmTrust func(probe *ServerProbeResult) bool
+	// PreverifiedProbe optionally provides a ServerProbeResult already fetched
+	// and confirmed by the interactive wizard so InitClient skips re-probing
+	// and re-prompting ConfirmTrust.
+	PreverifiedProbe *ServerProbeResult
 }
 
 // InitStatus summarizes the authorization / recovery outcome of InitClient.
@@ -762,18 +796,23 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	}
 	defer p2pHost.Close()
 
-	probe, err := ProbeServerIdentity(ctx, p2pHost, id, opts.ServerTarget, opts.BootstrapPeers, opts.DHTProtocolPrefix)
-	if err != nil {
-		return nil, err
-	}
-
-	if expPQ := strings.ToLower(strings.TrimSpace(opts.ExpectedPQKey)); expPQ != "" {
-		if !strings.EqualFold(probe.PQKeyFingerprint, expPQ) {
-			return nil, fmt.Errorf("server ML-DSA-87 fingerprint mismatch: expected %s, got %s", expPQ, probe.PQKeyFingerprint)
+	var probe *ServerProbeResult
+	if opts.PreverifiedProbe != nil {
+		probe = opts.PreverifiedProbe
+	} else {
+		probe, err = ProbeServerIdentity(ctx, p2pHost, id, opts.ServerTarget, opts.BootstrapPeers, opts.DHTProtocolPrefix)
+		if err != nil {
+			return nil, err
 		}
-	} else if opts.ConfirmTrust != nil {
-		if !opts.ConfirmTrust(probe) {
-			return nil, fmt.Errorf("server identity not trusted by user; initialization aborted")
+
+		if expPQ := strings.ToLower(strings.TrimSpace(opts.ExpectedPQKey)); expPQ != "" {
+			if !strings.EqualFold(probe.PQKeyFingerprint, expPQ) {
+				return nil, fmt.Errorf("server ML-DSA-87 fingerprint mismatch: expected %s, got %s", expPQ, probe.PQKeyFingerprint)
+			}
+		} else if opts.ConfirmTrust != nil {
+			if !opts.ConfirmTrust(probe) {
+				return nil, fmt.Errorf("server identity not trusted by user; initialization aborted")
+			}
 		}
 	}
 
