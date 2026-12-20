@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -147,15 +148,15 @@ func main() {
 
 	cfg, err := config.LoadServerConfig(*configPath)
 	if err != nil {
-		log.Printf("Warning: Failed to load config file %s: %v. Using defaults.", *configPath, err)
-		cfg = &config.ServerConfig{}
-		cfg.Storage.SQLitePath = "server_state.db"
-		cfg.Storage.BlobStoreDir = "server_blobs"
+		if errors.Is(err, os.ErrNotExist) {
+			log.Fatalf("Config file %s not found. Run 'server init' for guided setup (or 'server init -yes' for quick defaults).", *configPath)
+		}
+		log.Fatalf("Failed to load config file %s: %v", *configPath, err)
 	}
 
 	// 1. Identity Derivation (Mnemonic Mandatory)
 	if cfg.Mnemonic == "" {
-		log.Fatal("Mnemonic is mandatory in server.yaml. Run 'server keygen' to generate one.")
+		log.Fatalf("Mnemonic is mandatory in %s. Run 'server init' for guided setup (or 'server keygen' to generate a mnemonic manually).", *configPath)
 	}
 
 	if verbose {
