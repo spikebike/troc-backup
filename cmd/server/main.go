@@ -616,6 +616,7 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 	mnemonic := strings.TrimSpace(*mnemFlag)
 	bootstrapPeers := splitCSV(*bootFlag)
 	directPeers := splitCSV(*peerFlag)
+	allowOverwrite := *forceFlag
 
 	// Guided interactive onboarding (default when -yes is not passed and we aren't jumping straight into mnemonic recovery).
 	if !*autoYes && (mnemonic == "" || *freshFlag) {
@@ -636,6 +637,7 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 		}
 		if out.RecoverMnemonic != "" {
 			mnemonic = out.RecoverMnemonic
+			allowOverwrite = allowOverwrite || out.OverwriteConfirmed
 			// Fall through to Path B: Disaster recovery below.
 		} else {
 			res := out.ServerResult
@@ -706,7 +708,7 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 	}
 
 	// Path B: Disaster recovery using an existing 24-word mnemonic.
-	if !*forceFlag {
+	if !allowOverwrite {
 		if _, err := os.Stat(*cfgFlag); err == nil {
 			log.Fatalf("Refusing to overwrite existing %q (pass -force to overwrite during recovery)", *cfgFlag)
 		}

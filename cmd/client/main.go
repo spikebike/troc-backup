@@ -1539,6 +1539,7 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	prefixFlag := initFS.String("protocol-prefix", "", "Optional private DHT protocol prefix (used with -bootstrap)")
 	cfgOutFlag := initFS.String("config", defaultConfigPath, "Output path for client.yaml")
 	dbOutFlag := initFS.String("db", defaultDBPath, "Output path for recovered backup.db")
+	forceFlag := initFS.Bool("force", false, "Overwrite an existing client.yaml without prompting")
 	autoYes := initFS.Bool("yes", false, "Non-interactive quick setup: skip guided wizard prompts and automatically accept/pin server keys")
 	initArgs, _ := parseSubcommandFlags(initFS, subArgs)
 
@@ -1595,6 +1596,8 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	} else {
 		p = wizard.NewPrompter(os.Stdin, os.Stdout)
 		wOut, err := runGuidedClientWizard(p, clientWizardInput{
+			ConfigPath:    *cfgOutFlag,
+			Overwrite:     *forceFlag,
 			Mnemonic:      mnemonic,
 			HostName:      hostName,
 			HostExplicit:  hostExplicit,
