@@ -126,7 +126,7 @@ client verify [-b backup_id] [-v] [-q] <dir>
 client verify <backup_id> <dir> [-v] [-q]
 client verify [-b backup_id] <backed_up_dir> <local_dir> [-v] [-q]
 ```
-Compare a backup snapshot recorded in local `backup.db` against a directory on disk (**offline** — no server connection required) using full-file BLAKE3 content checksums. Reports counts of **Identical**, **Missing**, **Changed**, and **Extra** (local-only) files, and lists missing/changed paths (use `-q` for summary counts only, or `-v` to list all diffs including extra files).
+Compare a backup snapshot recorded in local `backup.db` against a directory on disk (**offline** — no server connection required) using full-file BLAKE3 content checksums. Reports counts of **Identical**, **Missing**, **Changed**, and **Extra** (local-only) files, lists missing/changed paths (use `-q` for summary counts only, or `-v` to list all diffs including extra files), and exits with status `1` if any backed-up files are missing or changed.
 - `-b <id>` (or positional `<backup_id>`): compare against a specific backup snapshot (defaults to the latest backup).
 - `<backed_up_dir> <local_dir>`: compare a backed-up directory tree against a different local directory (for example, to verify a restored folder after `client restore`).
 
@@ -149,7 +149,7 @@ Analyze local `backup.db` (**offline** — no server connection required) to ide
 ```
 client restore [-b backup_id] <file_or_dir> [destination_dir]
 ```
-Restore a file or directory prefix from the server over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams using concurrent file workers and pooled read/decrypt/decompress buffers. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal. Each chunk is verified against its ciphertext BLAKE3 hash and conditionally decompressed according to its recorded `file_blobs.compressed` flag (supporting mixed compressed and uncompressed backups). Before keeping any restored file, the client verifies the reconstructed whole-file plaintext BLAKE3 checksum (`hash_plain`) and exact byte size against `backup.db` (removing any partial/corrupt output on mismatch), then restores permissions and nanosecond-precision modification times.
+Restore a file or directory prefix from the server over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams using concurrent file workers and pooled read/decrypt/decompress buffers. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal. Each chunk is verified against its ciphertext BLAKE3 hash and conditionally decompressed according to its recorded `file_blobs.compressed` flag (supporting mixed compressed and uncompressed backups). Before keeping any restored file, the client verifies the reconstructed whole-file plaintext BLAKE3 checksum (`hash_plain`) and exact byte size against `backup.db` (removing any partial/corrupt output on mismatch), restores permissions and nanosecond-precision modification times, and exits with status `1` if any file fails to restore or verify.
 
 ### status
 ```

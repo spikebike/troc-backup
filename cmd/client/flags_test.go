@@ -1,12 +1,21 @@
 package main
 
 import (
+	"encoding/hex"
+	"errors"
 	"flag"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+
+	"lukechampine.com/blake3"
+	"p2p-backup/internal/client"
+	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/db"
 )
 
 func TestParseSubcommandFlags(t *testing.T) {
@@ -164,5 +173,130 @@ func TestExpandHomeAndResolveExcludes(t *testing.T) {
 	}
 	if !reflect.DeepEqual([]string(excludes), []string{"~/models", ".cache"}) {
 		t.Fatalf("excludes = %v, want [~/models .cache]", excludes)
+	}
+}
+
+func TestCLIHelperProcess(t *testing.T) {
+	if os.Getenv("TBR_CLI_HELPER_PROCESS") != "1" {
+		return
+	}
+	// Strip test runner arguments up to "--" and invoke main() with the CLI args.
+	for i, a := range os.Args {
+		if a == "--" {
+			os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
+			flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+			main()
+			os.Exit(0)
+		}
+	}
+	os.Exit(2)
+}
+
+func runCLISubprocess(t *testing.T, cliArgs ...string) (string, int) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmdArgs := append([]string{"-test.run=^TestCLIHelperProcess$", "--"}, cliArgs...)
+	cmd := exec.Command(exe, cmdArgs...)
+	cmd.Env = append(os.Environ(), "TBR_CLI_HELPER_PROCESS=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode()
+	}
+	t.Fatalf("unexpected subprocess execution error: %v\n%s", err, string(out))
+	return "", -1
+}
+
+func TestClientCLIExitCodesOnFailuresAndSuccess(t *testing.T) {
+	if verifyReportExitCode(&client.VerifyReport{IdenticalCount: 5, ExtraCount: 2}) != 0 {
+		t.Fatal("expected exit code 0 when only ExtraCount > 0")
+	}
+	if verifyReportExitCode(&client.VerifyReport{MissingCount: 1}) != 1 {
+		t.Fatal("expected exit code 1 when MissingCount > 0")
+	}
+	if verifyReportExitCode(&client.VerifyReport{ChangedCount: 1}) != 1 {
+		t.Fatal("expected exit code 1 when ChangedCount > 0")
+	}
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	helloPath := filepath.Join(srcDir, "hello.txt")
+	content := []byte("verified content")
+	if err := os.WriteFile(helloPath, content, 0644); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+
+	mnem, err := crypto.GenerateMnemonic()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic: %v", err)
+	}
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	dbPath := filepath.Join(tmp, "backup.db")
+	if err := os.WriteFile(cfgPath, []byte("mnemonic: \""+mnem+"\"\n"), 0600); err != nil {
+		t.Fatalf("write client.yaml: %v", err)
+	}
+
+	database, err := db.InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	sum := blake3.Sum256(content)
+	hashHex := hex.EncodeToString(sum[:])
+	_, err = database.Exec(`INSERT INTO backups (id, start_time, end_time, status) VALUES (1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'completed')`)
+	if err == nil {
+		_, err = database.Exec(`INSERT INTO directories (id, full_path, first_seen, last_seen) VALUES (1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`, srcDir)
+	}
+	if err == nil {
+		_, err = database.Exec(`INSERT INTO files (id, dir_id, filename, deleted) VALUES (1, 1, 'hello.txt', 0)`)
+	}
+	if err == nil {
+		_, err = database.Exec(`INSERT INTO file_versions (id, file_id, backup_id, mtime, size, hash_plain) VALUES (1, 1, 1, 1700000000, ?, ?)`, len(content), hashHex)
+	}
+	if err == nil {
+		_, err = database.Exec(`INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence, compressed) VALUES (1, 'deadbeef00000000000000000000000000000000000000000000000000000000', 64, 0, 1)`)
+	}
+	database.Close()
+	if err != nil {
+		t.Fatalf("seed backup.db: %v", err)
+	}
+
+	// 1. Intact verify -> exit code 0 (even if an extra local file is present!).
+	if err := os.WriteFile(filepath.Join(srcDir, "extra.txt"), []byte("untracked"), 0644); err != nil {
+		t.Fatalf("write extra.txt: %v", err)
+	}
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "verify", srcDir); code != 0 {
+		t.Fatalf("expected verify exit code 0 on intact files (+ extra), got %d:\n%s", code, out)
+	}
+
+	// 2. Corrupted local file -> verify MUST exit 1!
+	if err := os.WriteFile(helloPath, []byte("corrupted!"), 0644); err != nil {
+		t.Fatalf("corrupt hello.txt: %v", err)
+	}
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "verify", srcDir); code != 1 {
+		t.Fatalf("expected verify exit code 1 on changed file, got %d:\n%s", code, out)
+	}
+
+	// 3. History on existing file -> exit code 0; history on non-existent file -> exit code 1!
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "history", helloPath); code != 0 {
+		t.Fatalf("expected history exit code 0 on existing file, got %d:\n%s", code, out)
+	}
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "history", filepath.Join(srcDir, "no_such_file.txt")); code != 1 {
+		t.Fatalf("expected history exit code 1 on missing file, got %d:\n%s", code, out)
+	}
+
+	// 4. Failed restore (fake-upload MockRPCClient returns missing chunks) -> exit code 1!
+	restoreOut := filepath.Join(tmp, "restored")
+	out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "restore", srcDir, restoreOut)
+	if code != 1 || !strings.Contains(out, "Restore failed") {
+		t.Fatalf("expected failed restore exit code 1, got %d:\n%s", code, out)
 	}
 }

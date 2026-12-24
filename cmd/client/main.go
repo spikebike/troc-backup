@@ -183,7 +183,21 @@ func resolveGlobalExcludes(rawExcludes []string) []string {
 	return out
 }
 
+func verifyReportExitCode(report *client.VerifyReport) int {
+	if report == nil || report.MissingCount > 0 || report.ChangedCount > 0 {
+		return 1
+	}
+	return 0
+}
+
 func main() {
+	exitCode := 0
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
+
 	// Parse command-line flags
 	configPath := flag.String("config", "client.yaml", "Path to the client configuration file")
 	fakeUpload := flag.Bool("fake-upload", false, "Simulate upload process without connecting to server")
@@ -668,6 +682,7 @@ func main() {
 		if database != nil {
 			database.Close()
 		}
+		exitCode = verifyReportExitCode(report)
 		return
 	}
 
@@ -679,6 +694,7 @@ func main() {
 
 		restorer := client.NewRestorer(database, nil, nil, "", verbose)
 		ctx := context.Background()
+		historyFailed := false
 		for _, target := range args[1:] {
 			lookupTarget := target
 			if !filepath.IsAbs(lookupTarget) {
@@ -688,11 +704,15 @@ func main() {
 			}
 			if err := restorer.PrintHistory(ctx, lookupTarget); err != nil {
 				log.Printf("History lookup failed for %s: %v", target, err)
+				historyFailed = true
 			}
 		}
 
 		if database != nil {
 			database.Close()
+		}
+		if historyFailed {
+			exitCode = 1
 		}
 		return
 	}
@@ -800,6 +820,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to start libp2p client host: %v", err)
 		}
+		defer p2pHost.Close()
 
 		ctx := context.Background()
 		rpcClient, err = client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, cfg.Server.ExpectedServerPQKey, id.PQTLSCert, verbose, extraVerbose)
@@ -1144,6 +1165,7 @@ func main() {
 		err = restorer.Restore(ctx, absTarget, targetBackupID)
 		if err != nil {
 			log.Printf("Restore failed for %s: %v", target, err)
+			exitCode = 1
 		}
 
 		database.Close()
@@ -1188,6 +1210,9 @@ func main() {
 			}
 			report.PrintSummary(os.Stdout)
 			database.Close()
+			if report.OfferErrors > 0 {
+				exitCode = 1
+			}
 			return
 		}
 
@@ -1335,8 +1360,9 @@ func main() {
 		// Record final backup status and end_time, then drain DBWriter before
 		// checkpointing and closing SQLite so no buffered writes are lost.
 		finalStatus := "completed"
-		if uploader.FailedBatches() > 0 || len(uploader.FailedHashes()) > 0 {
+		if uploader.FailedBatches() > 0 || len(uploader.FailedHashes()) > 0 || rbErr != nil {
 			finalStatus = "completed_with_errors"
+			exitCode = 1
 		}
 		finCh := make(chan db.DBResult, 1)
 		dbJobChan <- db.DBJob{
@@ -1359,9 +1385,17 @@ func main() {
 			}
 			byFiles, byBytes := crawler.TopChurnDirs(10)
 			client.PrintTopChurnDirs(os.Stdout, byFiles, byBytes)
-			log.Println("Backup process completed successfully.")
+			if finalStatus == "completed" {
+				log.Println("Backup process completed successfully.")
+			} else {
+				log.Printf("Backup process completed with errors (failed batches=%d, failed chunks=%d).", uploader.FailedBatches(), len(uploader.FailedHashes()))
+			}
 		} else {
-			fmt.Println("Backup completed.")
+			if finalStatus == "completed" {
+				fmt.Println("Backup completed.")
+			} else {
+				fmt.Printf("Backup completed with errors (failed batches=%d, failed chunks=%d).\n", uploader.FailedBatches(), len(uploader.FailedHashes()))
+			}
 		}
 
 		// Optional automatic retention prune after a clean backup (before uploading backup.db)
