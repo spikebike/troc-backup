@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS files (
     first_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
     last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
     deleted BOOLEAN DEFAULT 0,
+    deleted_at DATETIME,
     FOREIGN KEY(dir_id) REFERENCES directories(id),
     UNIQUE(dir_id, filename)
 );
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS file_versions (
     gid INTEGER NOT NULL DEFAULT 0,
     mode INTEGER NOT NULL DEFAULT 0,
     symlink_target TEXT NOT NULL DEFAULT '',
+    deleted BOOLEAN NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE,
     FOREIGN KEY(backup_id) REFERENCES backups(id) ON DELETE CASCADE
@@ -114,6 +116,8 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN symlink_target TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE file_blobs ADD COLUMN compressed INTEGER NOT NULL DEFAULT 1")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT -1")
+	_, _ = db.Exec("ALTER TABLE files ADD COLUMN deleted_at DATETIME")
+	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT 0")
 	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")

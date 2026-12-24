@@ -26,7 +26,7 @@ The client uses a highly parallel, configurable pipeline to maximize hardware ut
 Normalized schema acts as the versioned File System Manifest (`backup.db`):
 - **`backups` table**: `id` (PK), `timestamp`, `status`.
 - **`directories` table**: `id` (PK), `full_path`, `first_seen`, `last_seen`.
-- **`files` table**: `id` (PK), `dir_id` (FK), `filename`, `first_seen`, `last_seen`.
+- **`files` table**: `id` (PK), `dir_id` (FK), `filename`, `first_seen`, `last_seen`, `deleted`, `deleted_at`.
 - **`file_versions` table**: `id` (PK), `file_id` (FK), `backup_id` (FK), `mtime`, `mtime_ns`, `size`, `uid`, `gid`, `mode`, `hash_plain`, `deleted`, `symlink_target`.
 - **`file_blobs` table**: Maps `file_version_id` directly to `hash_encrypted`, `size`, `sequence`, and `compressed` (`1` = Zstd-compressed, `0` = raw). This is the recipe to rebuild a file during restore.
 

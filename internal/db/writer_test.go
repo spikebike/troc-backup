@@ -172,4 +172,20 @@ func TestInitClientDBMigratesFileBlobsCompressedDefault(t *testing.T) {
 	if mtimeNs != -1 {
 		t.Fatalf("expected legacy file_versions row to default mtime_ns=-1, got %d", mtimeNs)
 	}
+
+	var verDeleted int
+	if err := migrated.QueryRow("SELECT deleted FROM file_versions WHERE id = 1").Scan(&verDeleted); err != nil {
+		t.Fatalf("query migrated file_versions.deleted column: %v", err)
+	}
+	if verDeleted != 0 {
+		t.Fatalf("expected legacy file_versions row to default deleted=0, got %d", verDeleted)
+	}
+
+	var deletedAt sql.NullString
+	if err := migrated.QueryRow("SELECT deleted_at FROM files WHERE id = 1").Scan(&deletedAt); err != nil {
+		t.Fatalf("query migrated files.deleted_at column: %v", err)
+	}
+	if deletedAt.Valid {
+		t.Fatalf("expected legacy active files row to default deleted_at=NULL, got %q", deletedAt.String)
+	}
 }

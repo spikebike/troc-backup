@@ -2,6 +2,7 @@ package client
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // cacheDirTagSignature is the standard 43-byte header defined by the
@@ -84,6 +86,10 @@ type Crawler struct {
 
 	churnMu  sync.Mutex
 	dirChurn map[string]DirChurnStat
+
+	walkMu          sync.Mutex
+	walkedDirs      map[string]struct{}
+	skippedSubtrees []string
 }
 
 // Metrics returns a snapshot of the files and bytes classified by the crawler.
@@ -351,6 +357,11 @@ func (c *Crawler) Start(backupID int64) {
 	c.CurrentBackupID = backupID
 	log.Printf("Started backup job #%d", c.CurrentBackupID)
 
+	c.walkMu.Lock()
+	c.walkedDirs = make(map[string]struct{})
+	c.skippedSubtrees = nil
+	c.walkMu.Unlock()
+
 	dirQueue := make(chan string, 10000)
 	var wg sync.WaitGroup
 
@@ -359,6 +370,7 @@ func (c *Crawler) Start(backupID int64) {
 		go c.crawlerWorker(dirQueue, &wg)
 	}
 
+	var activeRoots []string
 	for _, dir := range c.BackupDirs {
 		if c.isExcluded(dir) {
 			if c.Verbose {
@@ -366,6 +378,7 @@ func (c *Crawler) Start(backupID int64) {
 			}
 			continue
 		}
+		activeRoots = append(activeRoots, filepath.Clean(dir))
 		log.Printf("Syncing directory root: %s", dir)
 		wg.Add(1)
 		dirQueue <- dir
@@ -373,6 +386,10 @@ func (c *Crawler) Start(backupID int64) {
 
 	wg.Wait()
 	close(dirQueue)
+
+	// Sweep previously backed-up subdirectories under activeRoots that were
+	// completely deleted (or replaced by a file/symlink) so their files are marked deleted.
+	c.sweepDeletedDirectories(activeRoots)
 
 	// Close the channel to signal workers that scanning is complete
 	close(c.JobChan)
@@ -396,6 +413,13 @@ func (c *Crawler) crawlerWorker(dirQueue chan string, wg *sync.WaitGroup) {
 // Returns a slice of found subdirectories to be enqueued.
 func (c *Crawler) syncDirectory(dirPath string) []string {
 	c.dirsWalked.Add(1)
+	cleanDir := filepath.Clean(dirPath)
+	c.walkMu.Lock()
+	if c.walkedDirs != nil {
+		c.walkedDirs[cleanDir] = struct{}{}
+	}
+	c.walkMu.Unlock()
+
 	var subDirs []string
 
 	// 1. Fetch DB state for this directory by joining on full_path (100% read-only)
@@ -408,6 +432,9 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	// 2. Read filesystem state
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
+		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			c.recordSkippedSubtree(cleanDir)
+		}
 		log.Printf("Failed to read dir %s: %v", dirPath, err)
 		return nil
 	}
@@ -416,6 +443,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	if c.ExcludeCaches {
 		if tagged, marker := isCacheTaggedDir(dirPath, entries); tagged {
 			c.skippedCacheDirs.Add(1)
+			c.recordSkippedSubtree(cleanDir)
 			if c.Verbose {
 				log.Printf("Skipping cache/excluded directory (%s): %s", marker, dirPath)
 			}
@@ -427,6 +455,9 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	for _, entry := range entries {
 		fullPath := filepath.Join(dirPath, entry.Name())
 		if c.isExcluded(fullPath) {
+			if entry.IsDir() {
+				c.recordSkippedSubtree(filepath.Clean(fullPath))
+			}
 			continue
 		}
 
@@ -530,4 +561,120 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	}
 
 	return subDirs
+}
+
+func (c *Crawler) recordSkippedSubtree(cleanPath string) {
+	c.walkMu.Lock()
+	c.skippedSubtrees = append(c.skippedSubtrees, cleanPath)
+	c.walkMu.Unlock()
+}
+
+func isSameOrDescendant(path, prefix string) bool {
+	if path == prefix {
+		return true
+	}
+	sep := string(os.PathSeparator)
+	if strings.HasSuffix(prefix, sep) {
+		return strings.HasPrefix(path, prefix)
+	}
+	return strings.HasPrefix(path, prefix+sep)
+}
+
+func isUnderAnyPrefix(path string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if isSameOrDescendant(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDirectoryGoneUnderRoot walks path components from root down to targetDir using
+// os.Lstat (never following symlinks) and returns true only when targetDir or an
+// ancestor no longer exists on disk or was replaced by a non-directory (regular
+// file or symlink). Permission errors return false so unreadable directories never
+// trigger false deletions.
+func isDirectoryGoneUnderRoot(root, targetDir string) bool {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)
+	}
+	if !fi.IsDir() {
+		return true
+	}
+	rel, err := filepath.Rel(root, targetDir)
+	if err != nil || rel == "." {
+		return false
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err = os.Lstat(cur)
+		if err != nil {
+			return os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)
+		}
+		if !fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// sweepDeletedDirectories marks active files inside previously backed-up
+// subdirectories under activeRoots as deleted when those subdirectories were
+// removed from disk (or replaced by a file/symlink), while skipping excluded,
+// cache-tagged, or unreadable subtrees.
+func (c *Crawler) sweepDeletedDirectories(activeRoots []string) {
+	if c.DB == nil || len(activeRoots) == 0 {
+		return
+	}
+	dbDirs, err := getActiveDirsUnderRoots(c.DB, activeRoots)
+	if err != nil {
+		log.Printf("DB query error checking deleted directories: %v", err)
+		return
+	}
+
+	c.walkMu.Lock()
+	walked := c.walkedDirs
+	skipped := append([]string(nil), c.skippedSubtrees...)
+	c.walkMu.Unlock()
+
+	for _, dbDir := range dbDirs {
+		cleanDBDir := filepath.Clean(dbDir)
+		if _, ok := walked[cleanDBDir]; ok {
+			continue
+		}
+		if c.isExcluded(cleanDBDir) || isUnderAnyPrefix(cleanDBDir, skipped) {
+			continue
+		}
+		var matchedRoot string
+		for _, r := range activeRoots {
+			if isSameOrDescendant(cleanDBDir, r) {
+				matchedRoot = r
+				break
+			}
+		}
+		if matchedRoot == "" || !isDirectoryGoneUnderRoot(matchedRoot, cleanDBDir) {
+			continue
+		}
+
+		dbFiles, err := getDirectoryFileStates(c.DB, dbDir)
+		if err != nil {
+			log.Printf("DB query error for deleted dir %s: %v", dbDir, err)
+			continue
+		}
+		for name, dbState := range dbFiles {
+			c.deletedFiles.Add(1)
+			c.deletedBytes.Add(dbState.Size)
+			c.JobChan <- FileJob{
+				DirPath:  dbDir,
+				FileName: name,
+				BackupID: c.CurrentBackupID,
+				Deleted:  true,
+			}
+		}
+	}
 }

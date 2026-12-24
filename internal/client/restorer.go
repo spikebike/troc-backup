@@ -721,7 +721,9 @@ func (r *Restorer) PrintHistory(ctx context.Context, relativePath string) error 
 	for _, row := range history {
 
 		displayHash := row.Hash
-		if len(row.Hash) > 32 {
+		if row.Deleted {
+			displayHash = "(deleted)"
+		} else if len(row.Hash) > 32 {
 			displayHash = row.Hash[:32] + "..."
 		} else if row.Hash == "" {
 			displayHash = "(empty file)"

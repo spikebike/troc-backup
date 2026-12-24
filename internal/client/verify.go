@@ -364,7 +364,7 @@ func queryBackupTreeFiles(ctx context.Context, database *sql.DB, backupRoot stri
 				ORDER BY v2.id DESC
 				LIMIT 1
 			)
-			WHERE 1=1
+			WHERE COALESCE(v.deleted, 0) = 0
 		`
 		args = append(args, targetBackupID)
 	} else {
@@ -374,7 +374,7 @@ func queryBackupTreeFiles(ctx context.Context, database *sql.DB, backupRoot stri
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
 				SELECT v2.id FROM file_versions v2
-				WHERE v2.file_id = f.id
+				WHERE v2.file_id = f.id AND COALESCE(v2.deleted, 0) = 0
 				ORDER BY v2.id DESC
 				LIMIT 1
 			)

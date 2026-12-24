@@ -515,7 +515,7 @@ func main() {
 			log.Fatalf("Failed to reset directories last_seen: %v", err)
 		}
 
-		_, err = database.Exec(`UPDATE file_versions SET mtime = 0, mtime_ns = -1`)
+		_, err = database.Exec(`UPDATE file_versions SET mtime = 0, mtime_ns = -1 WHERE COALESCE(deleted, 0) = 0`)
 		if err != nil {
 			log.Fatalf("Failed to reset files mtime: %v", err)
 		}

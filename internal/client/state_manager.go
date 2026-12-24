@@ -81,7 +81,7 @@ func (s *StateManager) processArchive(archive FileArchive) {
 	}
 
 	if archive.Deleted {
-		markFileDeleted(s.DBJobChan, dirID, archive.FileName)
+		markFileDeleted(s.DBJobChan, dirID, archive.FileName, archive.BackupID)
 		if s.Verbose {
 			log.Printf("StateManager marked file as deleted: %s/%s", archive.DirPath, archive.FileName)
 		}

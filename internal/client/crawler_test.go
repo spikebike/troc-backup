@@ -403,3 +403,226 @@ func TestCrawlerDetectsSizeOlderMtimeSubSecondAndTypeChanges(t *testing.T) {
 		t.Fatalf("restored sub-second mtime = %v, want %v", st.ModTime(), tSubsec2)
 	}
 }
+
+func TestDeletedSubdirectoriesAndPointInTimeSnapshotLifecycle(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	nestedDir := filepath.Join(srcDir, "removed_dir", "nested")
+	swappedDir := filepath.Join(srcDir, "swapped_dir")
+	excludedDir := filepath.Join(srcDir, "excluded_later")
+	for _, d := range []string{srcDir, nestedDir, swappedDir, excludedDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	writeF := func(p, s string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatalf("mkdir parent of %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	keepPath := filepath.Join(srcDir, "keep.txt")
+	lifePath := filepath.Join(srcDir, "lifecycle.txt")
+	deepPath := filepath.Join(nestedDir, "deep.txt")
+	swappedChild := filepath.Join(swappedDir, "child.txt")
+	excludedSafe := filepath.Join(excludedDir, "safe.txt")
+
+	writeF(keepPath, "always-here")
+	writeF(lifePath, "v1-initial")
+	writeF(deepPath, "deep-secret-v1")
+	writeF(swappedChild, "inside-swapped-dir")
+	writeF(excludedSafe, "excluded-must-stay-active")
+
+	database, err := db.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	rpcMock := newMemBlobRPC()
+	key := bytes.Repeat([]byte{0x6C}, 32)
+
+	runCycleWithExcludes := func(backupID int64, excludes []string) CrawlMetrics {
+		dbJobChan := make(chan db.DBJob, 256)
+		dbDone := db.StartDBWriter(database, dbJobChan)
+		resCh := make(chan db.DBResult, 1)
+		dbJobChan <- db.DBJob{
+			Query:      "INSERT INTO backups (id, start_time, status) VALUES (?, CURRENT_TIMESTAMP, 'running')",
+			Args:       []any{backupID},
+			ResultChan: resCh,
+		}
+		if r := <-resCh; r.Err != nil {
+			t.Fatalf("insert backup %d: %v", backupID, r.Err)
+		}
+
+		jobChan := make(chan FileJob, 32)
+		uploadChan := make(chan UploadJob, 64)
+		archiveChan := make(chan FileArchive, 32)
+		stats := NewBackupStats()
+
+		crawler := NewCrawler(database, dbJobChan, []string{srcDir}, jobChan, 2, false)
+		if len(excludes) > 0 {
+			crawler.SetExcludes(srcDir, excludes)
+		}
+		uploader := NewUploader(dbJobChan, uploadChan, rpcMock, 1, 10, false, false, backupID, stats)
+		stateManager := NewStateManager(database, dbJobChan, archiveChan, false)
+		cryptoPool := NewCryptoPool(key, 2, uploadChan, archiveChan, false, true, stats, 10, 1)
+		cryptoPool.SetBlockSize(64 * 1024)
+
+		go stateManager.Start()
+		uploader.Start()
+		cryptoPool.Start(jobChan)
+		crawler.Start(backupID)
+		cryptoPool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		uploader.Wait()
+		stateManager.Wait()
+		finCh := make(chan db.DBResult, 1)
+		dbJobChan <- db.DBJob{
+			Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = ?",
+			Args:       []any{backupID},
+			ResultChan: finCh,
+		}
+		<-finCh
+		close(dbJobChan)
+		<-dbDone
+		return crawler.Metrics()
+	}
+
+	// Backup #1: all 5 files backed up.
+	m1 := runCycleWithExcludes(1, nil)
+	if m1.NewFiles != 5 {
+		t.Fatalf("Backup #1 expected 5 new files, got %+v", m1)
+	}
+
+	// Backup #2:
+	// - remove lifecycle.txt (direct file delete)
+	// - rm -rf removed_dir (nested subdirectory delete — Bug B!)
+	// - replace swapped_dir directory with a symlink to keep.txt (dir -> symlink swap!)
+	// - exclude excluded_later (must NOT mark excluded_later/safe.txt as deleted!)
+	if err := os.Remove(lifePath); err != nil {
+		t.Fatalf("remove lifecycle.txt: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(srcDir, "removed_dir")); err != nil {
+		t.Fatalf("remove removed_dir: %v", err)
+	}
+	if err := os.RemoveAll(swappedDir); err != nil {
+		t.Fatalf("remove swapped_dir: %v", err)
+	}
+	if err := os.Symlink("keep.txt", swappedDir); err != nil {
+		t.Fatalf("symlink swapped_dir: %v", err)
+	}
+
+	m2 := runCycleWithExcludes(2, []string{excludedDir})
+	if m2.DeletedFiles != 3 {
+		t.Fatalf("Backup #2 expected 3 deleted files (lifecycle.txt + deep.txt + child.txt), got %+v", m2)
+	}
+
+	// Verify excluded_later/safe.txt was NOT marked deleted!
+	var safeDeleted int
+	if err := database.QueryRow(`SELECT deleted FROM files WHERE filename = 'safe.txt'`).Scan(&safeDeleted); err != nil {
+		t.Fatalf("query safe.txt: %v", err)
+	}
+	if safeDeleted != 0 {
+		t.Fatalf("excluded directory file safe.txt was falsely marked deleted!")
+	}
+
+	// Backup #3: no changes (deleted files must NOT trigger duplicate delete jobs).
+	m3 := runCycleWithExcludes(3, []string{excludedDir})
+	if m3.DeletedFiles != 0 || m3.ChangedFiles != 0 || m3.NewFiles != 0 {
+		t.Fatalf("Backup #3 expected 0 changes/deletes, got %+v", m3)
+	}
+
+	// Backup #4: re-create lifecycle.txt and removed_dir/nested/deep.txt with new contents.
+	writeF(lifePath, "v4-reborn")
+	writeF(deepPath, "deep-reborn-v4")
+	m4 := runCycleWithExcludes(4, []string{excludedDir})
+	if m4.NewFiles != 2 {
+		t.Fatalf("Backup #4 expected 2 re-created files as new, got %+v", m4)
+	}
+
+	// --- Point-in-Time Verification across Backups #1, #2, #3, #4 (Bug C!) ---
+
+	// 1. Snapshot #1: all 5 original files present; swapped_dir was a directory with child.txt.
+	r1 := filepath.Join(tmpDir, "restore_b1")
+	if err := NewRestorer(database, rpcMock, key, r1, false).Restore(ctx, srcDir, 1); err != nil {
+		t.Fatalf("Restore -b 1: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r1, "lifecycle.txt")); err != nil || string(b) != "v1-initial" {
+		t.Fatalf("b1 lifecycle.txt = %q, err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r1, "removed_dir", "nested", "deep.txt")); err != nil || string(b) != "deep-secret-v1" {
+		t.Fatalf("b1 deep.txt = %q, err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r1, "swapped_dir", "child.txt")); err != nil || string(b) != "inside-swapped-dir" {
+		t.Fatalf("b1 child.txt = %q, err=%v", b, err)
+	}
+	vRep1, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{BackupID: 1, BackupRoot: srcDir, LocalDir: r1})
+	if err != nil || vRep1.IdenticalCount != 5 || vRep1.MissingCount != 0 || vRep1.ChangedCount != 0 || vRep1.ExtraCount != 0 {
+		t.Fatalf("Verify -b 1 mismatch: rep=%+v err=%v", vRep1, err)
+	}
+
+	// 2. Snapshots #2 and #3: deleted files MUST NOT be resurrected!
+	for _, bid := range []int64{2, 3} {
+		rDir := filepath.Join(tmpDir, "restore_b"+string(rune('0'+bid)))
+		if err := NewRestorer(database, rpcMock, key, rDir, false).Restore(ctx, srcDir, bid); err != nil {
+			t.Fatalf("Restore -b %d: %v", bid, err)
+		}
+		for _, mustNotExist := range []string{
+			filepath.Join(rDir, "lifecycle.txt"),
+			filepath.Join(rDir, "removed_dir", "nested", "deep.txt"),
+		} {
+			if _, statErr := os.Lstat(mustNotExist); !os.IsNotExist(statErr) {
+				t.Fatalf("Backup #%d falsely resurrected deleted file %s (err=%v)", bid, mustNotExist, statErr)
+			}
+		}
+		// Direct RestoreFile on a deleted file as of Backup #2/#3 must error (never create a 0-byte empty file).
+		directDir := filepath.Join(tmpDir, "direct_b"+string(rune('0'+bid)))
+		if err := NewRestorer(database, rpcMock, key, directDir, false).RestoreFile(ctx, lifePath, bid, srcDir); err == nil {
+			t.Fatalf("expected direct RestoreFile of deleted lifecycle.txt at -b %d to fail", bid)
+		}
+
+		// ListBackedUpFiles without -a at -b 2/#3 must show strictly 3 active entries (keep.txt, swapped_dir symlink, excluded_later/safe.txt).
+		activeEntries, err := ListBackedUpFiles(database, ctx, srcDir, bid, false)
+		if err != nil || len(activeEntries) != 3 {
+			t.Fatalf("ls -b %d expected 3 active entries, got %d (err=%v): %+v", bid, len(activeEntries), err, activeEntries)
+		}
+		// ListBackedUpFiles WITH -a at -b 2/#3 must show all 6 entries (3 active + 3 deleted with real last size > 0).
+		allEntries, err := ListBackedUpFiles(database, ctx, srcDir, bid, true)
+		if err != nil || len(allEntries) != 6 {
+			t.Fatalf("ls -a -b %d expected 6 entries, got %d (err=%v)", bid, len(allEntries), err)
+		}
+		for _, e := range allEntries {
+			if filepath.Base(e.FullPath) == "lifecycle.txt" && (!e.Deleted || e.Size != int64(len("v1-initial"))) {
+				t.Fatalf("ls -a -b %d expected lifecycle.txt deleted with last size %d, got %+v", bid, len("v1-initial"), e)
+			}
+		}
+
+		vRep, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{BackupID: bid, BackupRoot: srcDir, LocalDir: rDir})
+		if err != nil || vRep.IdenticalCount != 3 || vRep.MissingCount != 0 || vRep.ChangedCount != 0 || vRep.ExtraCount != 0 {
+			t.Fatalf("Verify -b %d mismatch: rep=%+v err=%v", bid, vRep, err)
+		}
+	}
+
+	// 3. Snapshot #4 (and latest 0): re-created files restore their v4 contents!
+	r4 := filepath.Join(tmpDir, "restore_b4")
+	if err := NewRestorer(database, rpcMock, key, r4, false).Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore latest (b4): %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r4, "lifecycle.txt")); err != nil || string(b) != "v4-reborn" {
+		t.Fatalf("b4 lifecycle.txt = %q, err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r4, "removed_dir", "nested", "deep.txt")); err != nil || string(b) != "deep-reborn-v4" {
+		t.Fatalf("b4 deep.txt = %q, err=%v", b, err)
+	}
+	vRep4, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{BackupID: 4, BackupRoot: srcDir, LocalDir: r4})
+	if err != nil || vRep4.IdenticalCount != 5 || vRep4.MissingCount != 0 || vRep4.ChangedCount != 0 || vRep4.ExtraCount != 0 {
+		t.Fatalf("Verify -b 4 mismatch: rep=%+v err=%v", vRep4, err)
+	}
+}
