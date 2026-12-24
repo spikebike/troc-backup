@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -1348,6 +1349,10 @@ func main() {
 			stopProgress()
 		}
 
+		if skippedTorn := cryptoPool.SkippedTornFiles(); skippedTorn > 0 {
+			log.Printf("Warning: Skipped %d file(s) that were actively modified while reading to prevent torn snapshots; they will be backed up on the next run.", skippedTorn)
+		}
+
 		// Roll back any file_versions from this backup referencing failed chunk uploads
 		// so subsequent incremental backups retry them automatically without client reset.
 		rolledBack, rbErr := uploader.RollbackFailedUploads()
@@ -1811,12 +1816,38 @@ func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, arg
 	return nil
 }
 
+func readMetadataBundleEntry(path string) (os.FileInfo, []byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file (mode=%v)", path, info.Mode())
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	return info, data, nil
+}
+
 func uploadMetadata(ctx context.Context, filePaths []string, key []byte, rpcClient client.RPCClient, verbose bool) error {
+	if len(filePaths) == 0 || strings.TrimSpace(filePaths[0]) == "" {
+		return fmt.Errorf("missing required metadata database path")
+	}
 	if verbose {
 		log.Println("Bundling and encrypting metadata...")
 	}
 
-	// 1. Create a tar.zst bundle
+	// 1. Create a tar.zst bundle. filePaths[0] is the primary SQLite manifest (backup.db)
+	// and is strictly mandatory: never upload a partial special bundle missing backup.db,
+	// which would shadow intact older recovery bundles at version #1.
 	var buf bytes.Buffer
 	enc, err := zstd.NewWriter(&buf)
 	if err != nil {
@@ -1824,48 +1855,76 @@ func uploadMetadata(ctx context.Context, filePaths []string, key []byte, rpcClie
 	}
 	tw := tar.NewWriter(enc)
 
-	bundledCount := 0
-	for _, path := range filePaths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			log.Printf("Warning: failed to read %s: %v", path, err)
+	hasDatabase := false
+	for i, path := range filePaths {
+		isRequiredDB := i == 0
+		if strings.TrimSpace(path) == "" {
+			if isRequiredDB {
+				_ = tw.Close()
+				_ = enc.Close()
+				return fmt.Errorf("missing required metadata database path")
+			}
 			continue
 		}
 
-		info, err := os.Stat(path)
+		info, data, err := readMetadataBundleEntry(path)
 		if err != nil {
-			log.Printf("Warning: failed to stat %s: %v", path, err)
-			continue
+			if !isRequiredDB && errors.Is(err, os.ErrNotExist) {
+				// Optional secondary file (e.g. client.yaml in a CLI-flag-only run) does not exist on disk.
+				if verbose {
+					log.Printf("Metadata bundle: skipping non-existent optional file %s", path)
+				}
+				continue
+			}
+			_ = tw.Close()
+			_ = enc.Close()
+			if isRequiredDB {
+				return fmt.Errorf("read required metadata database %s: %w", path, err)
+			}
+			return fmt.Errorf("read metadata file %s: %w", path, err)
+		}
+
+		if isRequiredDB && len(data) == 0 {
+			_ = tw.Close()
+			_ = enc.Close()
+			return fmt.Errorf("required metadata database %s is empty", path)
 		}
 
 		hdr, err := tar.FileInfoHeader(info, "")
 		if err != nil {
-			log.Printf("Warning: failed to create tar header for %s: %v", path, err)
-			continue
+			_ = tw.Close()
+			_ = enc.Close()
+			return fmt.Errorf("create tar header for %s: %w", path, err)
 		}
-		// ensure the name is just the basename
+		// Ensure the archived entry name is strictly the basename and matches the exact bytes read.
 		hdr.Name = filepath.Base(path)
+		hdr.Size = int64(len(data))
 
 		if err := tw.WriteHeader(hdr); err != nil {
-			log.Printf("Warning: failed to write tar header for %s: %v", path, err)
-			continue
+			_ = tw.Close()
+			_ = enc.Close()
+			return fmt.Errorf("write tar header for %s: %w", path, err)
 		}
 		if _, err := tw.Write(data); err != nil {
-			log.Printf("Warning: failed to write tar data for %s: %v", path, err)
-			continue
+			_ = tw.Close()
+			_ = enc.Close()
+			return fmt.Errorf("write tar data for %s: %w", path, err)
 		}
-		bundledCount++
+		if isRequiredDB {
+			hasDatabase = true
+		}
 	}
 
 	if err := tw.Close(); err != nil {
+		_ = enc.Close()
 		return fmt.Errorf("close tar: %w", err)
 	}
 	if err := enc.Close(); err != nil {
 		return fmt.Errorf("close zstd: %w", err)
 	}
 
-	if bundledCount == 0 {
-		return nil
+	if !hasDatabase {
+		return fmt.Errorf("refusing to upload recovery bundle without metadata database")
 	}
 
 	// 2. Encrypt the bundle

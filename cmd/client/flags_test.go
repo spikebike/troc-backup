@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -10,12 +12,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/client"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/db"
+	"p2p-backup/internal/rpc"
 )
 
 func TestParseSubcommandFlags(t *testing.T) {
@@ -298,5 +302,154 @@ func TestClientCLIExitCodesOnFailuresAndSuccess(t *testing.T) {
 	out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "restore", srcDir, restoreOut)
 	if code != 1 || !strings.Contains(out, "Restore failed") {
 		t.Fatalf("expected failed restore exit code 1, got %d:\n%s", code, out)
+	}
+}
+
+type specialBundleCaptureRPC struct {
+	client.MockRPCClient
+	mu       sync.Mutex
+	specials []rpc.Metadata
+	blobs    map[string][]byte
+}
+
+func newSpecialBundleCaptureRPC() *specialBundleCaptureRPC {
+	return &specialBundleCaptureRPC{blobs: make(map[string][]byte)}
+}
+
+func (s *specialBundleCaptureRPC) OfferItems(ctx context.Context, items []rpc.Metadata) (rpc.UploadPlan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var plan rpc.UploadPlan
+	for i, it := range items {
+		if _, exists := s.blobs[it.Hash]; !exists {
+			plan.NeededIndices = append(plan.NeededIndices, int32(i))
+			if it.IsSpecial {
+				s.specials = append(s.specials, it)
+			}
+		}
+	}
+	return plan, nil
+}
+
+func (s *specialBundleCaptureRPC) UploadItemsStreamed(ctx context.Context, items []rpc.StreamItem) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range items {
+		var buf bytes.Buffer
+		if _, err := buf.ReadFrom(it.Data); err != nil {
+			return err
+		}
+		s.blobs[hex.EncodeToString(it.Header.Hash[:])] = buf.Bytes()
+	}
+	return nil
+}
+
+func (s *specialBundleCaptureRPC) ListSpecialItems(ctx context.Context) ([]rpc.Metadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]rpc.Metadata, len(s.specials))
+	copy(out, s.specials)
+	return out, nil
+}
+
+func (s *specialBundleCaptureRPC) DownloadItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found []rpc.ItemData
+	var missing []string
+	for _, h := range hashes {
+		if data, ok := s.blobs[h]; ok {
+			found = append(found, rpc.ItemData{
+				Meta: rpc.Metadata{Hash: h, Size: int64(len(data)), IsSpecial: true},
+				Data: data,
+			})
+		} else {
+			missing = append(missing, h)
+		}
+	}
+	return found, missing, nil
+}
+
+func TestUploadMetadataRequiresIntactDatabaseAndAllowsMissingOptionalConfig(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	key := crypto.Hash([]byte("metadata-bundle-completeness-key"))
+	mockRPC := newSpecialBundleCaptureRPC()
+
+	dbPath := filepath.Join(tmp, "backup.db")
+	database, err := db.InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	if _, err := database.Exec(`INSERT INTO backups (id, start_time, end_time, status) VALUES (1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'completed')`); err != nil {
+		t.Fatalf("seed backup.db: %v", err)
+	}
+	_, _ = database.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	database.Close()
+
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server_addr: /ip4/127.0.0.1/udp/4001/quic-v1\n"), 0600); err != nil {
+		t.Fatalf("write client.yaml: %v", err)
+	}
+
+	// 1. Valid backup.db + client.yaml uploads special bundle #1 cleanly.
+	if err := uploadMetadata(ctx, []string{dbPath, cfgPath}, key, mockRPC, false); err != nil {
+		t.Fatalf("uploadMetadata valid bundle: %v", err)
+	}
+	if len(mockRPC.specials) != 1 {
+		t.Fatalf("expected 1 uploaded special bundle, got %d", len(mockRPC.specials))
+	}
+
+	// 2. Missing backup.db with valid client.yaml MUST fail and NEVER upload a partial client.yaml-only bundle.
+	missingDB := filepath.Join(tmp, "missing.db")
+	if err := uploadMetadata(ctx, []string{missingDB, cfgPath}, key, mockRPC, false); err == nil {
+		t.Fatalf("expected uploadMetadata to fail when backup.db is missing")
+	}
+
+	// 3. Empty (0-byte) backup.db MUST fail and NEVER upload.
+	emptyDB := filepath.Join(tmp, "empty.db")
+	if err := os.WriteFile(emptyDB, nil, 0600); err != nil {
+		t.Fatalf("write empty.db: %v", err)
+	}
+	if err := uploadMetadata(ctx, []string{emptyDB, cfgPath}, key, mockRPC, false); err == nil {
+		t.Fatalf("expected uploadMetadata to fail when backup.db is empty")
+	}
+
+	// 4. Directory path passed as backup.db or unreadable secondary config (directory instead of regular file) MUST fail.
+	dirAsFile := filepath.Join(tmp, "not_a_file_dir")
+	if err := os.MkdirAll(dirAsFile, 0755); err != nil {
+		t.Fatalf("mkdir dirAsFile: %v", err)
+	}
+	if err := uploadMetadata(ctx, []string{dirAsFile, cfgPath}, key, mockRPC, false); err == nil {
+		t.Fatalf("expected uploadMetadata to fail when db path is a directory")
+	}
+	if err := uploadMetadata(ctx, []string{dbPath, dirAsFile}, key, mockRPC, false); err == nil {
+		t.Fatalf("expected uploadMetadata to fail when secondary config path exists as a non-regular file")
+	}
+
+	// Ensure none of the 4 error cases uploaded a broken special blob that could shadow version #1!
+	if len(mockRPC.specials) != 1 {
+		t.Fatalf("expected strictly 1 special bundle on server after rejected partial uploads, got %d", len(mockRPC.specials))
+	}
+	recoverDir1 := filepath.Join(tmp, "recover1")
+	recDB, recCfg, recovered, err := client.RecoverClientBundle(ctx, mockRPC, key, recoverDir1, false)
+	if err != nil || !recovered || recDB == "" || recCfg == "" {
+		t.Fatalf("expected intact version #1 recovery of both backup.db and client.yaml, got db=%q cfg=%q recovered=%v err=%v",
+			recDB, recCfg, recovered, err)
+	}
+
+	// 5. Valid backup.db + non-existent optional client.yaml (CLI-flag-only run) MUST still succeed!
+	nonExistentCfg := filepath.Join(tmp, "does_not_exist_client.yaml")
+	if err := uploadMetadata(ctx, []string{dbPath, nonExistentCfg}, key, mockRPC, false); err != nil {
+		t.Fatalf("expected uploadMetadata with valid backup.db and non-existent optional client.yaml to succeed, got: %v", err)
+	}
+	if len(mockRPC.specials) != 2 {
+		t.Fatalf("expected 2 special bundles after valid DB-only upload, got %d", len(mockRPC.specials))
+	}
+	recoverDir2 := filepath.Join(tmp, "recover2")
+	recDB2, recCfg2, recovered2, err := client.RecoverClientBundle(ctx, mockRPC, key, recoverDir2, false)
+	if err != nil || !recovered2 || recDB2 == "" || recCfg2 != "" {
+		t.Fatalf("expected version #1 DB-only recovery to extract backup.db cleanly, got db=%q cfg=%q recovered=%v err=%v",
+			recDB2, recCfg2, recovered2, err)
 	}
 }

@@ -2,11 +2,14 @@ package client
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"p2p-backup/internal/crypto"
 )
@@ -361,4 +364,368 @@ func TestCryptoPoolLazyZstdEncoderPool(t *testing.T) {
 	if zAlloc < 1 || zAlloc > 4 {
 		t.Fatalf("expected zstd encoder count in [1, 4] across 8 goroutines, got %d", zAlloc)
 	}
+}
+
+func TestCryptoPoolTOCTOUSymlinkAndFIFOSwap(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	outsideSecret := filepath.Join(tmp, "outside_secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("TOP_SECRET_OUTSIDE_BACKUP_ROOT"), 0600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	key := crypto.Hash([]byte("toctou-swap-test-key"))
+
+	// 1. Regular file atomically swapped to a symlink pointing outside the backup root
+	// right between os.Lstat and openRegularNoFollow: must NEVER follow the symlink
+	// or encrypt outsideSecret, and must archive the symlink target cleanly.
+	victimName := "victim.txt"
+	victimPath := filepath.Join(srcDir, victimName)
+	if err := os.WriteFile(victimPath, []byte("benign initial content"), 0644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	// 2. Regular file atomically swapped to a FIFO named pipe right between os.Lstat
+	// and openRegularNoFollow: must NOT block waiting for a FIFO writer and must skip cleanly.
+	fifoSwapName := "fifo_swap.txt"
+	fifoSwapPath := filepath.Join(srcDir, fifoSwapName)
+	if err := os.WriteFile(fifoSwapPath, []byte("benign before fifo"), 0644); err != nil {
+		t.Fatalf("write fifo_swap: %v", err)
+	}
+
+	jobChan := make(chan FileJob, 4)
+	uploadChan := make(chan UploadJob, 16)
+	archiveChan := make(chan FileArchive, 4)
+	stats := NewBackupStats()
+	pool := NewCryptoPool(key, 1, uploadChan, archiveChan, false, false, stats, 10, 1)
+	pool.testBeforeOpenHook = func(fullPath string, attempt int) {
+		if attempt != 1 {
+			return
+		}
+		switch fullPath {
+		case victimPath:
+			tmpLink := filepath.Join(tmp, "swap_link")
+			_ = os.Remove(tmpLink)
+			if err := os.Symlink(outsideSecret, tmpLink); err == nil {
+				_ = os.Rename(tmpLink, victimPath)
+			}
+		case fifoSwapPath:
+			tmpFIFO := filepath.Join(tmp, "swap_fifo")
+			_ = os.Remove(tmpFIFO)
+			if err := syscall.Mkfifo(tmpFIFO, 0600); err == nil {
+				_ = os.Rename(tmpFIFO, fifoSwapPath)
+			}
+		}
+	}
+
+	pool.Start(jobChan)
+	uploadedCount := 0
+	var upWG sync.WaitGroup
+	upWG.Add(1)
+	go func() {
+		defer upWG.Done()
+		for j := range uploadChan {
+			uploadedCount++
+			if j.Release != nil {
+				j.Release()
+			}
+		}
+	}()
+
+	var archives []FileArchive
+	var arWG sync.WaitGroup
+	arWG.Add(1)
+	go func() {
+		defer arWG.Done()
+		for a := range archiveChan {
+			archives = append(archives, a)
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		jobChan <- FileJob{DirPath: srcDir, FileName: victimName, BackupID: 1}
+		jobChan <- FileJob{DirPath: srcDir, FileName: fifoSwapName, BackupID: 1}
+		close(jobChan)
+		pool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		upWG.Wait()
+		arWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CryptoPool hung on TOCTOU FIFO swap!")
+	}
+
+	if uploadedCount != 0 {
+		t.Fatalf("expected 0 uploaded blobs (symlink & FIFO must never have target/pipe bytes read), got %d", uploadedCount)
+	}
+	if len(archives) != 1 {
+		t.Fatalf("expected strictly 1 archive (symlink only, swapped FIFO skipped), got %d: %+v", len(archives), archives)
+	}
+	if archives[0].FileName != victimName || archives[0].SymlinkTarget != outsideSecret || len(archives[0].Chunks) != 0 {
+		t.Fatalf("expected victim.txt archived as symlink to %q with 0 chunks, got %+v", outsideSecret, archives[0])
+	}
+}
+
+func TestCryptoPoolConcurrentMidReadMutationRetryAndSkipTorn(t *testing.T) {
+	const blockSize = 64 * 1024 // 64 KiB chunks (LargeFileThreshold = 256 KiB)
+	key := crypto.Hash([]byte("mid-read-mutation-test-key"))
+	enc, err := crypto.NewChunkEncryptor(key)
+	if err != nil {
+		t.Fatalf("NewChunkEncryptor: %v", err)
+	}
+
+	t.Run("transient in-place mutation retries and commits consistent V2 snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		name := "transient.bin"
+		fullPath := filepath.Join(dir, name)
+
+		v1 := bytes.Repeat([]byte("A"), 3*blockSize)
+		v2 := bytes.Repeat([]byte("B"), 3*blockSize)
+		if err := os.WriteFile(fullPath, v1, 0644); err != nil {
+			t.Fatalf("write v1: %v", err)
+		}
+
+		jobChan := make(chan FileJob, 2)
+		uploadChan := make(chan UploadJob, 32)
+		archiveChan := make(chan FileArchive, 2)
+		stats := NewBackupStats()
+		pool := NewCryptoPool(key, 2, uploadChan, archiveChan, false, false, stats, 10, 1)
+		pool.SetBlockSize(blockSize)
+
+		// After chunk 0 ('AAA...') is read on attempt 1, overwrite the entire file in-place with V2 ('BBB...').
+		pool.testAfterChunkReadHook = func(p string, attempt int, seq int) {
+			if p == fullPath && attempt == 1 && seq == 0 {
+				f, err := os.OpenFile(p, os.O_WRONLY, 0)
+				if err == nil {
+					_, _ = f.WriteAt(v2, 0)
+					_ = f.Close()
+				}
+				future := time.Now().Add(2 * time.Second)
+				_ = os.Chtimes(p, future, future)
+			}
+		}
+
+		pool.Start(jobChan)
+		blobs := make(map[string][]byte)
+		var mu sync.Mutex
+		var upWG sync.WaitGroup
+		upWG.Add(1)
+		go func() {
+			defer upWG.Done()
+			for j := range uploadChan {
+				cp := make([]byte, len(j.Data))
+				copy(cp, j.Data)
+				mu.Lock()
+				blobs[j.Hash] = cp
+				mu.Unlock()
+				if j.FileTracker != nil {
+					j.FileTracker.ChunkDone(true)
+				}
+				if j.Release != nil {
+					j.Release()
+				}
+			}
+		}()
+
+		var archives []FileArchive
+		var arWG sync.WaitGroup
+		arWG.Add(1)
+		go func() {
+			defer arWG.Done()
+			for a := range archiveChan {
+				archives = append(archives, a)
+			}
+		}()
+
+		jobChan <- FileJob{DirPath: dir, FileName: name, BackupID: 1}
+		close(jobChan)
+		pool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		upWG.Wait()
+		arWG.Wait()
+
+		if pool.SkippedTornFiles() != 0 {
+			t.Fatalf("expected SkippedTornFiles=0 after clean retry, got %d", pool.SkippedTornFiles())
+		}
+		if stats.FilesQueuedUpload.Load() != 0 {
+			t.Fatalf("expected FilesQueuedUpload=0 after completion, got %d", stats.FilesQueuedUpload.Load())
+		}
+		if len(archives) != 1 {
+			t.Fatalf("expected 1 committed FileArchive, got %d", len(archives))
+		}
+		got := archives[0]
+		wantHash := hex.EncodeToString(crypto.Hash(v2))
+		if got.PlainHash != wantHash {
+			t.Fatalf("PlainHash = %s, want consistent V2 hash %s (torn snapshot committed!)", got.PlainHash, wantHash)
+		}
+		var reconstructed []byte
+		for _, ch := range got.Chunks {
+			plain, decErr := enc.DecryptTo(blobs[ch.EncHash], nil)
+			if decErr != nil {
+				t.Fatalf("decrypt chunk %d: %v", ch.Sequence, decErr)
+			}
+			reconstructed = append(reconstructed, plain...)
+		}
+		if !bytes.Equal(reconstructed, v2) {
+			t.Fatalf("reconstructed bytes do not match consistent V2 payload (len=%d want=%d)", len(reconstructed), len(v2))
+		}
+	})
+
+	t.Run("large parallel file growing mid-read aborts early and succeeds on retry", func(t *testing.T) {
+		dir := t.TempDir()
+		name := "large_grow.bin"
+		fullPath := filepath.Join(dir, name)
+
+		// 6 chunks (384 KiB > 256 KiB LargeFileThreshold) -> exercises processLargeFileChunks.
+		v1 := make([]byte, 6*blockSize)
+		for i := range v1 {
+			v1[i] = byte((i*13 + 7) & 0xff)
+		}
+		extra := bytes.Repeat([]byte("Z"), blockSize)
+		v2 := append(append([]byte(nil), v1...), extra...)
+
+		if err := os.WriteFile(fullPath, v1, 0644); err != nil {
+			t.Fatalf("write large_grow.bin: %v", err)
+		}
+
+		jobChan := make(chan FileJob, 2)
+		uploadChan := make(chan UploadJob, 32)
+		archiveChan := make(chan FileArchive, 2)
+		pool := NewCryptoPool(key, 4, uploadChan, archiveChan, false, true, nil, 10, 1)
+		pool.SetBlockSize(blockSize)
+
+		var appendOnce sync.Once
+		pool.testAfterChunkReadHook = func(p string, attempt int, seq int) {
+			if p == fullPath && attempt == 1 && seq == 0 {
+				appendOnce.Do(func() {
+					f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+					if err == nil {
+						_, _ = f.Write(extra)
+						_ = f.Close()
+					}
+					future := time.Now().Add(2 * time.Second)
+					_ = os.Chtimes(p, future, future)
+				})
+			}
+		}
+
+		pool.Start(jobChan)
+		var upWG sync.WaitGroup
+		upWG.Add(1)
+		go func() {
+			defer upWG.Done()
+			for j := range uploadChan {
+				if j.Release != nil {
+					j.Release()
+				}
+			}
+		}()
+		var archives []FileArchive
+		var arWG sync.WaitGroup
+		arWG.Add(1)
+		go func() {
+			defer arWG.Done()
+			for a := range archiveChan {
+				archives = append(archives, a)
+			}
+		}()
+
+		jobChan <- FileJob{DirPath: dir, FileName: name, BackupID: 1}
+		close(jobChan)
+		pool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		upWG.Wait()
+		arWG.Wait()
+
+		if len(archives) != 1 {
+			t.Fatalf("expected 1 archive after retry, got %d", len(archives))
+		}
+		wantHash := hex.EncodeToString(crypto.Hash(v2))
+		if archives[0].Size != int64(len(v2)) || len(archives[0].Chunks) != 7 || archives[0].PlainHash != wantHash {
+			t.Fatalf("unexpected large archive after growth retry: size=%d chunks=%d hash=%s (want size=%d chunks=7 hash=%s)",
+				archives[0].Size, len(archives[0].Chunks), archives[0].PlainHash, len(v2), wantHash)
+		}
+	})
+
+	t.Run("continuous in-place mutation skips file without archiving torn snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		name := "continuously_mutating.bin"
+		fullPath := filepath.Join(dir, name)
+		if err := os.WriteFile(fullPath, bytes.Repeat([]byte("X"), 3*blockSize), 0644); err != nil {
+			t.Fatalf("write continuously_mutating.bin: %v", err)
+		}
+
+		jobChan := make(chan FileJob, 2)
+		uploadChan := make(chan UploadJob, 32)
+		archiveChan := make(chan FileArchive, 2)
+		stats := NewBackupStats()
+		pool := NewCryptoPool(key, 2, uploadChan, archiveChan, false, false, stats, 10, 1)
+		pool.SetBlockSize(blockSize)
+
+		pool.testAfterChunkReadHook = func(p string, attempt int, seq int) {
+			if p == fullPath && seq == 0 {
+				f, err := os.OpenFile(p, os.O_WRONLY, 0)
+				if err == nil {
+					_, _ = f.WriteAt(bytes.Repeat([]byte{byte('0' + attempt)}, blockSize), int64(2*blockSize))
+					_ = f.Close()
+				}
+				future := time.Now().Add(time.Duration(attempt*3) * time.Second)
+				_ = os.Chtimes(p, future, future)
+			}
+		}
+
+		pool.Start(jobChan)
+		var upWG sync.WaitGroup
+		upWG.Add(1)
+		go func() {
+			defer upWG.Done()
+			for j := range uploadChan {
+				if j.FileTracker != nil {
+					j.FileTracker.ChunkDone(true)
+				}
+				if j.Release != nil {
+					j.Release()
+				}
+			}
+		}()
+
+		var archives []FileArchive
+		var arWG sync.WaitGroup
+		arWG.Add(1)
+		go func() {
+			defer arWG.Done()
+			for a := range archiveChan {
+				archives = append(archives, a)
+			}
+		}()
+
+		jobChan <- FileJob{DirPath: dir, FileName: name, BackupID: 1}
+		close(jobChan)
+		pool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		upWG.Wait()
+		arWG.Wait()
+
+		if len(archives) != 0 {
+			t.Fatalf("expected 0 archives for continuously mutating file (must never commit torn snapshot), got %+v", archives)
+		}
+		if pool.SkippedTornFiles() != 1 {
+			t.Fatalf("expected SkippedTornFiles=1, got %d", pool.SkippedTornFiles())
+		}
+		if stats.FilesQueuedUpload.Load() != 0 {
+			t.Fatalf("expected FilesQueuedUpload=0 (no tracker leak), got %d", stats.FilesQueuedUpload.Load())
+		}
+	})
 }

@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -31,7 +32,16 @@ const (
 	defaultMaxSessionCache = 131072
 	// cipherOverhead is the nonce (24 bytes) + Poly1305 tag (16 bytes).
 	cipherOverhead = crypto.NonceSizeX + 16
+	// maxConsistentReadAttempts is the maximum number of open+read passes per regular
+	// file when concurrent in-place writes are detected mid-read (1 initial + 1 retry).
+	maxConsistentReadAttempts = 2
 )
+
+// ErrFileModifiedDuringRead indicates a file changed in-place across all read attempts
+// and was skipped rather than recording a torn multi-chunk snapshot in backup.db.
+var ErrFileModifiedDuringRead = errors.New("file modified concurrently while reading; skipping torn snapshot")
+
+var errNotRegularFile = errors.New("not a regular file")
 
 // UploadJob represents an encrypted chunk that is ready to be uploaded.
 type UploadJob struct {
@@ -231,8 +241,13 @@ type CryptoPool struct {
 	zstdSem            chan struct{}
 	zstdFree           chan *zstdScratch
 	zstdAllocated      atomic.Int64 // Count of lazily allocated Zstd encoders/buffers (observability/tests)
+	skippedTornFiles   atomic.Int64 // Count of files skipped due to continuous concurrent writes while reading
 	rawChunkPool       sync.Pool    // Reusable raw chunk read buffers
 	zeroChunk          atomic.Pointer[cachedZeroChunk]
+
+	// Unexported deterministic test hooks (nil in production).
+	testBeforeOpenHook     func(fullPath string, attempt int)
+	testAfterChunkReadHook func(fullPath string, attempt int, seq int)
 }
 
 type zstdScratch struct {
@@ -611,6 +626,84 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, tracker *FileUp
 	}, nil
 }
 
+// SkippedTornFiles returns the number of files skipped because they were actively
+// modified in-place across all consistent-read attempts.
+func (p *CryptoPool) SkippedTornFiles() int64 {
+	return p.skippedTornFiles.Load()
+}
+
+// openRegularNoFollow opens fullPath without following terminal symlinks (O_NOFOLLOW)
+// and without blocking if the path was swapped for a FIFO/device node after Lstat
+// (O_NONBLOCK), verifies via fstat on the opened descriptor that the inode is a
+// regular file, clears O_NONBLOCK, and returns the opened *os.File and its FileInfo.
+func openRegularNoFollow(fullPath string) (*os.File, os.FileInfo, error) {
+	var fd int
+	var err error
+	for {
+		fd, err = syscall.Open(fullPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: fullPath, Err: err}
+	}
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, nil, &os.PathError{Op: "fstat", Path: fullPath, Err: err}
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, nil, errNotRegularFile
+	}
+
+	_ = syscall.SetNonblock(fd, false)
+	f := os.NewFile(uintptr(fd), fullPath)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func extractOwnerAndPerm(info os.FileInfo) (uid, gid uint32, perm os.FileMode) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		uid = stat.Uid
+		gid = stat.Gid
+	}
+	return uid, gid, info.Mode().Perm()
+}
+
+func (p *CryptoPool) archiveSymlink(job FileJob, fullPath string, info os.FileInfo) error {
+	target, err := os.Readlink(fullPath)
+	if err != nil {
+		return fmt.Errorf("readlink error: %w", err)
+	}
+	fileUID, fileGID, fileMode := extractOwnerAndPerm(info)
+	targetSize := int64(len(target))
+	p.ArchiveChan <- FileArchive{
+		DirPath:       job.DirPath,
+		FileName:      job.FileName,
+		BackupID:      job.BackupID,
+		Deleted:       false,
+		Mtime:         info.ModTime().Unix(),
+		MtimeNs:       int64(info.ModTime().Nanosecond()),
+		Size:          targetSize,
+		UID:           fileUID,
+		GID:           fileGID,
+		Mode:          uint32(fileMode),
+		PlainHash:     hex.EncodeToString(crypto.Hash([]byte(target))),
+		SymlinkTarget: target,
+	}
+	if p.Stats != nil {
+		p.Stats.AddFileRead(targetSize)
+	}
+	return nil
+}
+
 func (p *CryptoPool) processFile(job FileJob) error {
 	fullPath := filepath.Join(job.DirPath, job.FileName)
 
@@ -630,45 +723,13 @@ func (p *CryptoPool) processFile(job FileJob) error {
 		return err
 	}
 
-	// Extract UID, GID, and permissions
-	var fileUID, fileGID uint32
-	var fileMode os.FileMode
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		fileUID = stat.Uid
-		fileGID = stat.Gid
-	}
-	fileMode = info.Mode().Perm()
-
 	// Handle symbolic links without following them (handles file symlinks,
 	// directory symlinks, relative links, and dangling links safely with 0 blobs).
 	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(fullPath)
-		if err != nil {
-			return fmt.Errorf("readlink error: %w", err)
-		}
-		targetSize := int64(len(target))
-		p.ArchiveChan <- FileArchive{
-			DirPath:       job.DirPath,
-			FileName:      job.FileName,
-			BackupID:      job.BackupID,
-			Deleted:       false,
-			Mtime:         info.ModTime().Unix(),
-			MtimeNs:       int64(info.ModTime().Nanosecond()),
-			Size:          targetSize,
-			UID:           fileUID,
-			GID:           fileGID,
-			Mode:          uint32(fileMode),
-			PlainHash:     hex.EncodeToString(crypto.Hash([]byte(target))),
-			SymlinkTarget: target,
-		}
-		if p.Stats != nil {
-			p.Stats.AddFileRead(targetSize)
-		}
-		return nil
+		return p.archiveSymlink(job, fullPath, info)
 	}
 
-	// Skip non-regular special files (FIFOs/named pipes, sockets, device nodes)
-	// so os.Open can never hang or error on them.
+	// Skip non-regular special files (FIFOs/named pipes, sockets, device nodes).
 	if !info.Mode().IsRegular() {
 		if p.Verbose {
 			log.Printf("Skipping non-regular file: %s (mode=%v)", fullPath, info.Mode())
@@ -676,24 +737,70 @@ func (p *CryptoPool) processFile(job FileJob) error {
 		return nil
 	}
 
-	// 2. Open file for streaming
-	inFile, err := os.Open(fullPath)
+	// 2. Open and stream with O_NOFOLLOW + fstat pre/post consistency check so:
+	//    - TOCTOU swaps to symlinks or FIFOs between Lstat and open never follow
+	//      symlinks outside the backup root or block on named pipes.
+	//    - Concurrent in-place modifications while reading chunks are retried once
+	//      and never committed as torn snapshots into backup.db.
+	for attempt := 1; attempt <= maxConsistentReadAttempts; attempt++ {
+		if p.testBeforeOpenHook != nil {
+			p.testBeforeOpenHook(fullPath, attempt)
+		}
+
+		archive, totalRead, modified, err := p.readAndEncryptRegularFile(job, fullPath, attempt)
+		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				if p.Verbose {
+					log.Printf("Skipping non-regular file (swapped before open): %s", fullPath)
+				}
+				return nil
+			}
+			if errors.Is(err, syscall.ELOOP) {
+				if linfo, lerr := os.Lstat(fullPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+					return p.archiveSymlink(job, fullPath, linfo)
+				}
+			}
+			return err
+		}
+
+		if !modified {
+			p.ArchiveChan <- archive
+			if p.Stats != nil {
+				p.Stats.AddFileRead(totalRead)
+			}
+			return nil
+		}
+
+		if p.Verbose {
+			log.Printf("Detected concurrent modification while reading %s (attempt %d/%d)", fullPath, attempt, maxConsistentReadAttempts)
+		}
+	}
+
+	p.skippedTornFiles.Add(1)
+	return fmt.Errorf("%w: %s", ErrFileModifiedDuringRead, fullPath)
+}
+
+func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, attempt int) (FileArchive, int64, bool, error) {
+	inFile, openInfo, err := openRegularNoFollow(fullPath)
 	if err != nil {
-		return err
+		return FileArchive{}, 0, false, err
 	}
 	defer inFile.Close()
 
-	// We'll compute the full file hash as we read it
-	fullPlainHasher := blake3.New(32, nil)
+	fileUID, fileGID, fileMode := extractOwnerAndPerm(openInfo)
+	preMtime := openInfo.ModTime().Unix()
+	preMtimeNs := int64(openInfo.ModTime().Nanosecond())
+	preSize := openInfo.Size()
 
+	fullPlainHasher := blake3.New(32, nil)
 	archive := FileArchive{
 		DirPath:  job.DirPath,
 		FileName: job.FileName,
 		BackupID: job.BackupID,
 		Deleted:  false,
-		Mtime:    info.ModTime().Unix(),
-		MtimeNs:  int64(info.ModTime().Nanosecond()),
-		Size:     info.Size(),
+		Mtime:    preMtime,
+		MtimeNs:  preMtimeNs,
+		Size:     preSize,
 		UID:      fileUID,
 		GID:      fileGID,
 		Mode:     uint32(fileMode),
@@ -705,19 +812,18 @@ func (p *CryptoPool) processFile(job FileJob) error {
 		threshold = int64(defaultLargeFileChunks) * int64(p.BlockSize)
 	}
 
-	// 4. Process in 4MB blocks:
-	//    - Large files fan out chunk compression/hashing/encryption across all
-	//      shared chunk workers so a single giant file saturates multiple cores.
-	//    - Small/medium files run inline with zero extra channel overhead.
+	// Process in BlockSize (default 4 MiB) blocks:
+	// - Large files fan out chunk compression/hashing/encryption across all
+	//   shared chunk workers so a single giant file saturates multiple cores.
+	// - Small/medium files run inline with zero extra channel overhead.
 	tracker := NewFileUploadTracker(p.Stats)
 	defer tracker.FinishReading()
 
 	var totalRead int64
-	if p.chunkJobChan != nil && info.Size() > threshold {
-		var err error
-		totalRead, err = p.processLargeFileChunks(inFile, info.Size(), fullPlainHasher, &archive, tracker)
+	if p.chunkJobChan != nil && preSize > threshold {
+		totalRead, err = p.processLargeFileChunks(inFile, fullPath, attempt, preSize, fullPlainHasher, &archive, tracker)
 		if err != nil {
-			return err
+			return FileArchive{}, 0, false, err
 		}
 	} else {
 		chunkBuf := p.rawChunkPool.Get().([]byte)
@@ -725,41 +831,51 @@ func (p *CryptoPool) processFile(job FileJob) error {
 		sequence := 0
 
 		for {
-			n, err := io.ReadFull(inFile, chunkBuf)
+			n, readErr := io.ReadFull(inFile, chunkBuf)
 			if n > 0 {
 				totalRead += int64(n)
+				if totalRead > preSize {
+					// File grew while reading; stop early rather than chasing an appending writer.
+					return FileArchive{}, totalRead, true, nil
+				}
 				rawChunk := chunkBuf[:n]
-				fullPlainHasher.Write(rawChunk) // Full file hash uses raw data
+				fullPlainHasher.Write(rawChunk)
 
 				ca, procErr := p.processChunk(sequence, rawChunk, tracker)
 				if procErr != nil {
-					return procErr
+					return FileArchive{}, 0, false, procErr
 				}
 				archive.Chunks = append(archive.Chunks, ca)
+				if p.testAfterChunkReadHook != nil {
+					p.testAfterChunkReadHook(fullPath, attempt, sequence)
+				}
 				sequence++
 			}
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
+			if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
 				break
 			}
-			if err != nil {
-				return fmt.Errorf("file read error: %w", err)
+			if readErr != nil {
+				return FileArchive{}, 0, false, fmt.Errorf("file read error: %w", readErr)
 			}
 		}
 	}
 
-	// 5. Finalize full file metadata and send to StateManager
-	archive.Size = totalRead
-	archive.PlainHash = hex.EncodeToString(fullPlainHasher.Sum(nil))
-	p.ArchiveChan <- archive
-
-	if p.Stats != nil {
-		p.Stats.AddFileRead(totalRead)
+	postInfo, err := inFile.Stat()
+	if err != nil {
+		return FileArchive{}, 0, false, fmt.Errorf("post-read fstat error: %w", err)
+	}
+	postMtime := postInfo.ModTime().Unix()
+	postMtimeNs := int64(postInfo.ModTime().Nanosecond())
+	if totalRead != preSize || postInfo.Size() != totalRead || postMtime != preMtime || postMtimeNs != preMtimeNs {
+		return FileArchive{}, totalRead, true, nil
 	}
 
-	return nil
+	archive.Size = totalRead
+	archive.PlainHash = hex.EncodeToString(fullPlainHasher.Sum(nil))
+	return archive, totalRead, false, nil
 }
 
-func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive, tracker *FileUploadTracker) (int64, error) {
+func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fullPath string, attempt int, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive, tracker *FileUploadTracker) (int64, error) {
 	blockSize := int64(p.BlockSize)
 	if blockSize <= 0 {
 		blockSize = defaultBlockSize
@@ -787,16 +903,26 @@ func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, ful
 		n, err := io.ReadFull(inFile, buf)
 		if n > 0 {
 			totalRead += int64(n)
+			if totalRead > fileSize {
+				// File grew past pre-read fstat size; release buffer and abort early.
+				p.rawChunkPool.Put(buf)
+				<-inFlightSem
+				break
+			}
 			fullPlainHasher.Write(buf[:n])
+			curSeq := sequence
 			fileWG.Add(1)
 			p.chunkJobChan <- chunkWorkItem{
-				seq:     sequence,
+				seq:     curSeq,
 				buf:     buf,
 				rawLen:  n,
 				state:   state,
 				sem:     inFlightSem,
 				fileWG:  &fileWG,
 				tracker: tracker,
+			}
+			if p.testAfterChunkReadHook != nil {
+				p.testAfterChunkReadHook(fullPath, attempt, curSeq)
 			}
 			sequence++
 		} else {
