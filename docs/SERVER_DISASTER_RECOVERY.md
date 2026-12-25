@@ -9,7 +9,7 @@ This guide explains how to recover a TBR server from scratch after a catastrophi
 For bare-metal server recovery to succeed, three things must be in place before hardware fails:
 
 1. **Your 24-word server recovery phrase** is stored safely offline (paper, password manager, etc.). Your server's ECDSA P-384 `PeerID`, `ML-DSA-87` post-quantum key, and `MasterKey` are all deterministically derived from this phrase.
-2. **Periodic self-backups are enabled** (on by default: `storage.self_backup_interval_minutes: 60` in `server.yaml`). Every hour, the server creates a consistent SQLite snapshot (`VACUUM INTO`), bundles it with `server.yaml` and `peers.json`, pads it to the piece size, encrypts it with your `MasterKey` (XChaCha20-Poly1305), signs it with a 64-byte keyed BLAKE3 MAC, and mirrors copies across your trusted peers as a special recovery shard.
+2. **Periodic self-backups are enabled** (on by default: `storage.self_backup_interval_minutes: 60` in `server.yaml`). Every hour, the server creates a consistent SQLite snapshot (`VACUUM INTO`), bundles it with `server.yaml` and `peers.json`, pads it to the piece size, encrypts it with your `MasterKey` (XChaCha20-Poly1305), signs it with a 64-byte keyed BLAKE3 MAC, and mirrors copies across your trusted peers as a special recovery shard (retaining the 2 most recent snapshots and automatically releasing older superseded copies).
 3. **At least one surviving peer** in your swarm holds a copy of your latest special mirrored recovery shard.
 
 ---
@@ -87,8 +87,8 @@ Here is what happens automatically from the moment hardware fails until your ser
 
 ### 2. Passive Rescue & Zero-Knowledge Verification
 - When `server recover` starts, it derives the exact same P-384 `PeerID`, `ML-DSA-87` key, and `MasterKey` from your 24-word mnemonic.
-- As soon as a surviving peer connects over mutual TLS 1.3 + PQ-TLS (`ML-DSA-87` + `SecP384r1MLKEM1024`), your server calls `ListSpecialItems` on that peer, finds the highest-sequence mirrored recovery shard, and downloads it over `/tbr/stream/2.0.0`.
-- Your server unwraps the per-peer XChaCha20 stream encryption layer (using `MasterKey` + the peer's public key + shard metadata — requiring zero local DB state), verifies the 64-byte keyed BLAKE3 MAC, decrypts the XChaCha20-Poly1305 AEAD bundle, and unpacks `server.db`, `server.yaml`, and `peers.json`. A malicious or corrupted peer cannot forge or tamper with the bundle.
+- When multiple `-peer` multiaddrs are supplied (or multiple surviving peers connect simultaneously), `RecoverServer` probes `ListSpecialItems` across peers and attempts rescue in descending `SequenceNumber` order so a faster peer holding a stale snapshot never rolls your server state back when a fresher peer is reachable (automatically falling back if a higher-sequence candidate fails verification).
+- Your server unwraps the per-peer XChaCha20 stream encryption layer (using `MasterKey` + the peer's public key + shard metadata — requiring zero local DB state), verifies the 64-byte keyed BLAKE3 MAC, decrypts the XChaCha20-Poly1305 AEAD bundle, stages extraction, and verifies a non-empty valid SQLite 3 `server.db` before installing `server.db`, `server.yaml`, and `peers.json`. A malicious or corrupted peer cannot forge, truncate, or tamper with the bundle.
 
 ### 3. Startup Reconciliation on an Empty Disk
 - When you start `./server -config server.yaml` with the recovered `server_state.db` and an empty `server_blobs/` directory:

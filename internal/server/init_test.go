@@ -1,16 +1,21 @@
 package server
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	capnp "capnproto.org/go/capnp/v3"
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
 	"capnproto.org/go/capnp/v3/rpc/transport"
+	"github.com/klauspost/compress/zstd"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -18,6 +23,7 @@ import (
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/p2p"
+	"p2p-backup/internal/rpc"
 )
 
 func TestInitNewServerGeneratesConfig0600(t *testing.T) {
@@ -350,4 +356,230 @@ func TestRecoverServerInPlaceActiveAndPassive(t *testing.T) {
 			t.Fatal("timed out waiting for passive rescue")
 		}
 	})
+}
+
+func TestBugERecoverServerPicksHighestSequenceAndRejectsMissingServerDB(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	mnemA, _ := crypto.GenerateMnemonic()
+	mnemB1, _ := crypto.GenerateMnemonic()
+	mnemB2, _ := crypto.GenerateMnemonic()
+	idA, _ := crypto.DeriveIdentity(mnemA, true)
+	idB1, _ := crypto.DeriveIdentity(mnemB1, true)
+	idB2, _ := crypto.DeriveIdentity(mnemB2, true)
+
+	newTestHost := func(id *crypto.DerivedIdentity) host.Host {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.Identity(id.Libp2pPrivKey), p2p.TLSOnlySecurity())
+		if err != nil {
+			t.Fatalf("libp2p.New: %v", err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	hostA := newTestHost(idA)
+	hostB1 := newTestHost(idB1)
+	hostB2 := newTestHost(idB2)
+
+	const pieceSize = 64 * 1024
+	dirA := t.TempDir()
+	adminKey := strings.Repeat("ad", 32)
+	cfgAPath := filepath.Join(dirA, "server.yaml")
+	cfgAYAML := fmt.Sprintf("mnemonic: %q\nadmin_public_key: %q\nstorage:\n  sqlite_path: \"state.db\"\n", mnemA, adminKey)
+	if err := os.WriteFile(cfgAPath, []byte(cfgAYAML), 0600); err != nil {
+		t.Fatalf("write cfgA: %v", err)
+	}
+	dbA, err := InitDB(filepath.Join(dirA, "state.db"))
+	if err != nil {
+		t.Fatalf("init dbA: %v", err)
+	}
+	engA := NewEngine(EngineConfig{
+		DB:               dbA,
+		ConfigPath:       cfgAPath,
+		SQLitePath:       filepath.Join(dirA, "state.db"),
+		BlobStoreDir:     filepath.Join(dirA, "blobs"),
+		SpoolDir:         filepath.Join(dirA, "spool"),
+		QueueDir:         filepath.Join(dirA, "queue"),
+		DataShards:       2,
+		ParityShards:     1,
+		ShardSize:        2 * pieceSize,
+		P2PHost:          hostA,
+		MasterKey:        idA.MasterKey,
+		PQTLSCert:        idA.PQTLSCert,
+		PQKeyFingerprint: idA.PQKeyFingerprint,
+		AdminPublicKey:   adminKey,
+	})
+
+	wirePeerServer := func(h host.Host, id *crypto.DerivedIdentity) (*Engine, string) {
+		d := t.TempDir()
+		pdb, pErr := InitDB(filepath.Join(d, "peer.db"))
+		if pErr != nil {
+			t.Fatalf("init peer db: %v", pErr)
+		}
+		t.Cleanup(func() { pdb.Close() })
+		peng := NewEngine(EngineConfig{
+			DB:               pdb,
+			BlobStoreDir:     filepath.Join(d, "blobs"),
+			SpoolDir:         filepath.Join(d, "spool"),
+			QueueDir:         filepath.Join(d, "queue"),
+			DataShards:       2,
+			ParityShards:     1,
+			ShardSize:        2 * pieceSize,
+			P2PHost:          h,
+			MasterKey:        id.MasterKey,
+			PQTLSCert:        id.PQTLSCert,
+			PQKeyFingerprint: id.PQKeyFingerprint,
+		})
+		t.Cleanup(peng.Wait)
+		h.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+			defer s.Close()
+			pubHex, kErr := crypto.PubKeyHexForStream(h, s)
+			if kErr != nil {
+				return
+			}
+			pqConn, remoteFP, wErr := p2p.WrapServerStream(ctx, s, id.PQTLSCert, peng.GetPinnedPQKey(ctx, pubHex))
+			if wErr != nil {
+				return
+			}
+			defer pqConn.Close()
+			_ = peng.VerifyOrBindPQKey(ctx, pubHex, remoteFP)
+			dec := capnp.NewDecoder(pqConn)
+			dec.MaxMessageSize = p2p.MaxRPCMessageSize
+			enc := capnp.NewEncoder(pqConn)
+			codec := &customCodec{decoder: dec, encoder: enc, closer: pqConn.Close}
+			conn := capnprpc.NewConn(transport.New(codec), &capnprpc.Options{
+				BootstrapClient: capnp.NewClient(NewRPCHandler(peng, pubHex).NewServer()),
+			})
+			defer conn.Close()
+			<-conn.Done()
+		})
+		h.SetStreamHandler(p2p.ProtocolStream, func(s network.Stream) {
+			peng.HandleUnifiedStream(s)
+		})
+		addrA := fmt.Sprintf("%s/p2p/%s", hostA.Addrs()[0].String(), hostA.ID().String())
+		_, _ = pdb.Exec(`INSERT INTO peers (public_key, ip_address, status, source, is_manual, trust_tier) VALUES (?, ?, 'trusted', 'manual', 1, 4)`, idA.PubKeyHex, addrA)
+		return peng, fmt.Sprintf("%s/p2p/%s", h.Addrs()[0].String(), h.ID().String())
+	}
+
+	engB1, addrB1 := wirePeerServer(hostB1, idB1)
+	engB2, addrB2 := wirePeerServer(hostB2, idB2)
+
+	// Step 1: Connect ONLY B1, seed v1 client row, run SelfBackup #1 (stale snapshot S1), and sync to B1.
+	_, _ = dbA.Exec(`INSERT INTO clients (public_key, status, max_storage_size) VALUES ('client-v1-only', 'trusted', 0)`)
+	_, _ = dbA.Exec(`INSERT INTO peers (public_key, ip_address, status, source, is_manual, trust_tier) VALUES (?, ?, 'trusted', 'manual', 1, 4)`, idB1.PubKeyHex, addrB1)
+	if err := hostA.Connect(ctx, peer.AddrInfo{ID: hostB1.ID(), Addrs: hostB1.Addrs()}); err != nil {
+		t.Fatalf("connect A->B1: %v", err)
+	}
+	engA.RunSelfBackup(ctx)
+	engA.TriggerSyncMirrored(ctx)
+
+	// Disconnect/block B1 on A so B1 retains ONLY stale snapshot S1, then add B2 + v2 client row and run SelfBackup #2 (fresh snapshot S2 > S1)!
+	_, _ = dbA.Exec(`UPDATE peers SET status = 'blocked' WHERE public_key = ?`, idB1.PubKeyHex)
+	_, _ = dbA.Exec(`INSERT INTO clients (public_key, status, max_storage_size) VALUES ('fresh-client-v2', 'trusted', 0)`)
+	_, _ = dbA.Exec(`INSERT INTO peers (public_key, ip_address, status, source, is_manual, trust_tier) VALUES (?, ?, 'trusted', 'manual', 1, 4)`, idB2.PubKeyHex, addrB2)
+	if err := hostA.Connect(ctx, peer.AddrInfo{ID: hostB2.ID(), Addrs: hostB2.Addrs()}); err != nil {
+		t.Fatalf("connect A->B2: %v", err)
+	}
+	engA.RunSelfBackup(ctx)
+	engA.TriggerSyncMirrored(ctx)
+
+	var seqB1, seqB2 uint64
+	_ = engB1.DB.QueryRow(`SELECT MAX(sequence) FROM hosted_shards WHERE is_special = 1`).Scan(&seqB1)
+	_ = engB2.DB.QueryRow(`SELECT MAX(sequence) FROM hosted_shards WHERE is_special = 1`).Scan(&seqB2)
+	if seqB2 <= seqB1 {
+		t.Fatalf("expected monotonic self-backup sequence on B2 (%d) > B1 (%d)", seqB2, seqB1)
+	}
+
+	// Step 2: Also inject a validly MAC'd + encrypted bundle WITHOUT server.db at an even higher sequence (seqB2 + 100)
+	// onto B2 to prove AttemptRescue rejects missing-server.db bundles and falls back to seqB2!
+	var badBuf bytes.Buffer
+	zw, _ := zstd.NewWriter(&badBuf)
+	tw := tar.NewWriter(zw)
+	yamlBytes := []byte(cfgAYAML)
+	_ = tw.WriteHeader(&tar.Header{Name: "server.yaml", Size: int64(len(yamlBytes)), Mode: 0600})
+	_, _ = tw.Write(yamlBytes)
+	_ = tw.Close()
+	_ = zw.Close()
+
+	ct, err := crypto.Encrypt(idA.MasterKey, badBuf.Bytes())
+	if err != nil {
+		t.Fatalf("encrypt bad bundle: %v", err)
+	}
+	mac := crypto.SignRecoveryShard(idA.MasterKey, ct)
+	signedBad := append(append([]byte{}, mac...), ct...)
+	paddedBad := make([]byte, pieceSize)
+	copy(paddedBad, signedBad)
+	parentBadHash := hex.EncodeToString(crypto.Hash(paddedBad))
+	badSeq := seqB2 + 100
+	wireBad := append([]byte(nil), paddedBad...)
+	if err := XORPeerPieceBytes(wireBad, idA.MasterKey, idB2.PubKeyHex, parentBadHash, badSeq, 0); err != nil {
+		t.Fatalf("XORPeerPieceBytes bad bundle: %v", err)
+	}
+	wireBadHash := hex.EncodeToString(crypto.Hash(wireBad))
+	if err := engB2.UploadPeerItems(ctx, idA.PubKeyHex, []rpc.ItemData{{
+		Meta: rpc.Metadata{Hash: wireBadHash, Size: int64(len(wireBad)), Type: 1, IsSpecial: true, PieceIndex: 0, ParentShardHash: parentBadHash, SequenceNumber: badSeq, TotalPieces: 1},
+		Data: wireBad,
+	}}); err != nil {
+		t.Fatalf("upload bad special shard to B2: %v", err)
+	}
+
+	// Wipe A before recovering.
+	hostA.Close()
+	dbA.Close()
+
+	// Step 3: Verify AttemptRescue fails cleanly if ONLY the missing-server.db bundle is tried!
+	emptyDest := t.TempDir()
+	rebornHostCheck := newTestHost(idA)
+	if err := rebornHostCheck.Connect(ctx, peer.AddrInfo{ID: hostB2.ID(), Addrs: hostB2.Addrs()}); err != nil {
+		t.Fatalf("connect check->B2: %v", err)
+	}
+	checkEng := NewEngine(EngineConfig{
+		DB:               engB1.DB,
+		BlobStoreDir:     filepath.Join(emptyDest, "blobs"),
+		SpoolDir:         filepath.Join(emptyDest, "spool"),
+		QueueDir:         filepath.Join(emptyDest, "queue"),
+		P2PHost:          rebornHostCheck,
+		MasterKey:        idA.MasterKey,
+		PQTLSCert:        idA.PQTLSCert,
+		PQKeyFingerprint: idA.PQKeyFingerprint,
+	})
+	onlyBadMeta := []rpc.Metadata{{Hash: wireBadHash, Size: int64(len(wireBad)), Type: 1, IsSpecial: true, PieceIndex: 0, ParentShardHash: parentBadHash, SequenceNumber: badSeq, TotalPieces: 1}}
+	if err := checkEng.AttemptRescueWithItems(ctx, onlyBadMeta, hostB2.ID(), emptyDest); err == nil || !strings.Contains(err.Error(), "server.db") {
+		t.Fatalf("expected missing-server.db rescue bundle to be rejected, got err=%v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(emptyDest, "server.yaml")); statErr == nil {
+		t.Fatalf("expected staging failure not to leave partial server.yaml in destDir")
+	}
+	rebornHostCheck.Close()
+
+	// Step 4: Run RecoverServer with STALE peer addrB1 listed FIRST and addrB2 listed SECOND!
+	// RecoverServer must probe both, reject badSeq (missing server.db), and pick B2's seqB2 (NOT B1's stale seqB1)!
+	recoverDir := t.TempDir()
+	cfgOut := filepath.Join(recoverDir, "server.yaml")
+	res, err := RecoverServer(ctx, RecoverServerOptions{
+		Mnemonic:       mnemA,
+		ListenAddress:  "127.0.0.1:0",
+		ConfigPath:     cfgOut,
+		InstallInPlace: true,
+		EnableDHT:      false,
+		DirectPeers:    []string{addrB1, addrB2}, // Stale B1 intentionally first!
+		EnableUPnP:     false,
+	})
+	if err != nil {
+		t.Fatalf("RecoverServer multi-peer failed: %v", err)
+	}
+	if res.RecoveredFrom != hostB2.ID() {
+		t.Fatalf("expected recovery from fresher peer B2 (%s), got %s", hostB2.ID(), res.RecoveredFrom)
+	}
+
+	recoveredDB, err := InitDB(res.DBPath)
+	if err != nil {
+		t.Fatalf("open recovered DB: %v", err)
+	}
+	defer recoveredDB.Close()
+	var hasFreshV2 int
+	_ = recoveredDB.QueryRow(`SELECT COUNT(*) FROM clients WHERE public_key = 'fresh-client-v2'`).Scan(&hasFreshV2)
+	if hasFreshV2 != 1 {
+		t.Fatalf("expected recovered DB to contain 'fresh-client-v2' from newer snapshot S2 (avoiding rollback to B1's S1)")
+	}
 }

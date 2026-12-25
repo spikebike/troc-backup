@@ -179,12 +179,17 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 	copy(authenticatedCiphertext[crypto.RecoveryMACSize:], ciphertext)
 	ciphertext = authenticatedCiphertext
 
-	// 6. Ingest into a Special Dedicated Shard
+	// 6. Ingest into a Special Dedicated Shard with a strictly monotonic sequence number
 	blobHash := crypto.Hash(ciphertext)
 	blobHashHex := fmt.Sprintf("%x", blobHash)
 	nowSeq := uint64(time.Now().Unix())
 
 	e.mu.Lock()
+	var prevMaxSeq uint64
+	_ = e.DB.QueryRowContext(ctx, "SELECT COALESCE(MAX(sequence), 0) FROM shards WHERE mirrored = 1").Scan(&prevMaxSeq)
+	if nowSeq <= prevMaxSeq {
+		nowSeq = prevMaxSeq + 1
+	}
 	res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence, mirrored, total_pieces) VALUES ('sealed', ?, ?, 1, 1)", len(ciphertext), nowSeq)
 	if err != nil {
 		e.mu.Unlock()

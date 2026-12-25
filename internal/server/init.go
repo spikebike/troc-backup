@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -340,27 +341,82 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
+	type rescueCandidate struct {
+		pid  peer.ID
+		item rpc.Metadata
+	}
+
 	var rescueMu sync.Mutex
 	var recoveredFrom peer.ID
 	rescued := false
 	doneCh := make(chan struct{})
 
-	completeRescue := func(remotePID peer.ID, peerNode rpc.PeerNode) bool {
+	tryRescueCandidates := func(cands []rescueCandidate) bool {
+		if len(cands) == 0 {
+			return false
+		}
+		sort.SliceStable(cands, func(i, j int) bool {
+			return cands[i].item.SequenceNumber > cands[j].item.SequenceNumber
+		})
+
 		rescueMu.Lock()
 		defer rescueMu.Unlock()
 		if rescued {
 			return true
 		}
-		rescueCtx, cancel := context.WithTimeout(runCtx, 2*time.Minute)
-		defer cancel()
-		if err := engine.AttemptRescue(rescueCtx, peerNode, remotePID, workDir); err != nil {
-			log.Printf("Recovery attempt from peer %s failed: %v", remotePID, err)
-			return false
+
+		for _, c := range cands {
+			if runCtx.Err() != nil {
+				return false
+			}
+			rescueCtx, cancel := context.WithTimeout(runCtx, 2*time.Minute)
+			err := engine.AttemptRescueWithItems(rescueCtx, []rpc.Metadata{c.item}, c.pid, workDir)
+			cancel()
+			if err != nil {
+				log.Printf("Recovery attempt from peer %s (seq=%d) failed: %v", c.pid, c.item.SequenceNumber, err)
+				continue
+			}
+			rescued = true
+			recoveredFrom = c.pid
+			close(doneCh)
+			return true
 		}
-		rescued = true
-		recoveredFrom = remotePID
-		close(doneCh)
-		return true
+		return false
+	}
+
+	// Coalesce passive incoming peers over a brief window so simultaneous reconnections
+	// pick the peer advertising the highest SequenceNumber instead of whichever arrived 5ms first.
+	var passiveMu sync.Mutex
+	var passivePending []rescueCandidate
+	passiveTimerArmed := false
+
+	enqueuePassiveCandidates := func(remotePID peer.ID, items []rpc.Metadata) {
+		passiveMu.Lock()
+		for _, it := range items {
+			passivePending = append(passivePending, rescueCandidate{pid: remotePID, item: it})
+		}
+		shouldArm := !passiveTimerArmed && len(passivePending) > 0
+		if shouldArm {
+			passiveTimerArmed = true
+		}
+		passiveMu.Unlock()
+
+		if shouldArm {
+			go func() {
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-runCtx.Done():
+					return
+				}
+				passiveMu.Lock()
+				batch := passivePending
+				passivePending = nil
+				passiveTimerArmed = false
+				passiveMu.Unlock()
+
+				tryRescueCandidates(batch)
+			}()
+		}
 	}
 
 	// Passive rescue handler: surviving peers dial us via last-known IP or DHT.FindPeer.
@@ -390,7 +446,22 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 		defer rpcConn.Close()
 		peerNode := rpc.PeerNode(rpcConn.Bootstrap(runCtx))
 
-		completeRescue(remotePID, peerNode)
+		probeCtx, cancelProbe := context.WithTimeout(runCtx, 15*time.Second)
+		items, err := ProbeSpecialRescueItems(probeCtx, peerNode)
+		cancelProbe()
+		if err != nil {
+			if opts.Verbose {
+				log.Printf("Probe special rescue items from peer %s failed: %v", remotePID, err)
+			}
+			return
+		}
+		enqueuePassiveCandidates(remotePID, items)
+
+		// Keep stream/connection open until rescue completes or context ends.
+		select {
+		case <-doneCh:
+		case <-runCtx.Done():
+		}
 	})
 
 	// Optional DHT join so surviving peers can discover our new IP/port or NAT relay.
@@ -402,19 +473,20 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 		opts.OnListening(p2pHost)
 	}
 
-	// Optional active dialing of known surviving peers (completes rescue in ~1s if reachable).
+	// Optional active dialing of known surviving peers: probe all DirectPeers in parallel
+	// and rescue from the highest SequenceNumber first (preventing stale-peer rollback).
 	if len(opts.DirectPeers) > 0 {
 		go func() {
-			tryDialPeer := func(addrStr string) bool {
+			probeDirectPeer := func(addrStr string) []rescueCandidate {
 				maddr, err := multiaddr.NewMultiaddr(strings.TrimSpace(addrStr))
 				if err != nil {
 					log.Printf("Invalid -peer multiaddr %q: %v", addrStr, err)
-					return false
+					return nil
 				}
 				pi, err := peer.AddrInfoFromP2pAddr(maddr)
 				if err != nil {
 					log.Printf("Invalid -peer p2p addr %q: %v", addrStr, err)
-					return false
+					return nil
 				}
 				dialCtx, cancel := context.WithTimeout(runCtx, 15*time.Second)
 				defer cancel()
@@ -422,27 +494,27 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 					if opts.Verbose {
 						log.Printf("Direct dial to peer %s failed: %v", pi.ID, err)
 					}
-					return false
+					return nil
 				}
 				s, err := p2pHost.NewStream(dialCtx, pi.ID, p2p.ProtocolRPC)
 				if err != nil {
 					if opts.Verbose {
 						log.Printf("Open RPC stream to peer %s failed: %v", pi.ID, err)
 					}
-					return false
+					return nil
 				}
 				defer s.Close()
 
 				pubKeyHex, err := crypto.PubKeyHexForPeer(p2pHost, pi.ID)
 				if err != nil {
-					return false
+					return nil
 				}
 				pqConn, remotePQFP, err := p2p.WrapClientStream(dialCtx, s, id.PQTLSCert, "")
 				if err != nil {
 					if opts.Verbose {
 						log.Printf("PQ-TLS handshake to peer %s failed: %v", pi.ID, err)
 					}
-					return false
+					return nil
 				}
 				defer pqConn.Close()
 				_ = engine.VerifyOrBindPQKey(runCtx, pubKeyHex, remotePQFP)
@@ -453,20 +525,48 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 				codec := &customCodec{decoder: decoder, encoder: encoder, closer: pqConn.Close}
 				rpcConn := capnprpc.NewConn(transport.New(codec), nil)
 				defer rpcConn.Close()
-				peerNode := rpc.PeerNode(rpcConn.Bootstrap(runCtx))
+				peerNode := rpc.PeerNode(rpcConn.Bootstrap(dialCtx))
 
-				return completeRescue(pi.ID, peerNode)
+				items, err := ProbeSpecialRescueItems(dialCtx, peerNode)
+				if err != nil {
+					if opts.Verbose {
+						log.Printf("Probe special items on peer %s failed: %v", pi.ID, err)
+					}
+					return nil
+				}
+				out := make([]rescueCandidate, 0, len(items))
+				for _, it := range items {
+					out = append(out, rescueCandidate{pid: pi.ID, item: it})
+				}
+				return out
 			}
 
 			for {
-				for _, addrStr := range opts.DirectPeers {
-					if runCtx.Err() != nil {
-						return
-					}
-					if tryDialPeer(addrStr) {
-						return
-					}
+				if runCtx.Err() != nil {
+					return
 				}
+				var wg sync.WaitGroup
+				var batchMu sync.Mutex
+				var allCands []rescueCandidate
+
+				for _, addrStr := range opts.DirectPeers {
+					wg.Add(1)
+					go func(a string) {
+						defer wg.Done()
+						found := probeDirectPeer(a)
+						if len(found) > 0 {
+							batchMu.Lock()
+							allCands = append(allCands, found...)
+							batchMu.Unlock()
+						}
+					}(addrStr)
+				}
+				wg.Wait()
+
+				if tryRescueCandidates(allCands) {
+					return
+				}
+
 				select {
 				case <-doneCh:
 					return
