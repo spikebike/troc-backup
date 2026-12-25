@@ -125,7 +125,7 @@ func TestClientInitPendingTrustedDHTAndAutoRecovery(t *testing.T) {
 		if err := engine.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP); err != nil {
 			return
 		}
-		_, _, _, _ = engine.AuthorizeClient(ctx, pubKeyHex)
+		_, _, _, _ = engine.LookupClientAuth(ctx, pubKeyHex)
 
 		dec := capnp.NewDecoder(pqConn)
 		dec.MaxMessageSize = p2p.MaxRPCMessageSize

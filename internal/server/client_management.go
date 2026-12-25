@@ -41,12 +41,47 @@ func (e *Engine) SyncAllowedClients(ctx context.Context, allowedKeys []string) e
 	return nil
 }
 
-// AuthorizeClient registers a client connection and returns its status and quota.
+// LookupClientAuth checks if pubKeyHex is an already-registered client without
+// auto-inserting unknown callers (so P2P swarm peers and ephemeral TOFU probes
+// opening /tbr/rpc/2.0.0 streams never pollute the clients table).
+func (e *Engine) LookupClientAuth(ctx context.Context, pubKeyHex string) (exists bool, status string, quotaBytes int64, currentSize int64) {
+	if e.DB == nil || pubKeyHex == "" {
+		return false, "", 0, 0
+	}
+	err := e.DB.QueryRowContext(ctx,
+		"SELECT status, max_storage_size, current_storage_size FROM clients WHERE public_key = ?",
+		pubKeyHex,
+	).Scan(&status, &quotaBytes, &currentSize)
+	if err != nil {
+		return false, "", 0, 0
+	}
+	if pqKey := e.GetPinnedPQKey(ctx, pubKeyHex); pqKey != "" {
+		_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET pq_public_key = ? WHERE public_key = ? AND pq_public_key = ''", pqKey, pubKeyHex)
+	}
+	_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET last_seen = CURRENT_TIMESTAMP WHERE public_key = ?", pubKeyHex)
+	return true, status, quotaBytes, currentSize
+}
+
+// AuthorizeClient registers a client connection (when invoked on a BackupServer
+// client operation) and returns its status and quota. Known P2P swarm peers that
+// are not explicitly registered as clients are NOT auto-inserted into clients.
 func (e *Engine) AuthorizeClient(ctx context.Context, pubKeyHex string) (status string, quotaBytes int64, currentSize int64, err error) {
-	// Auto-register if new. If it's the admin, trust it immediately with unlimited quota (0).
+	if exists, st, q, cur := e.LookupClientAuth(ctx, pubKeyHex); exists {
+		return st, q, cur, nil
+	}
+
+	isAdmin := e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey
+	if !isAdmin {
+		var isKnownPeer bool
+		if pErr := e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM peers WHERE public_key = ?)", pubKeyHex).Scan(&isKnownPeer); pErr == nil && isKnownPeer {
+			return "peer", 0, 0, nil
+		}
+	}
+
+	// Auto-register new client. If it's the admin, trust it immediately with unlimited quota (0).
 	defaultStatus := "pending"
 	defaultQuota := int64(0)
-	if e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey {
+	if isAdmin {
 		defaultStatus = "trusted"
 	}
 

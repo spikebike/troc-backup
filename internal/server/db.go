@@ -317,6 +317,15 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	// Phase 7 migration: Remove isolated adoption tracking hashes from hosted_shards cleanly.
 	_, _ = db.Exec("DELETE FROM hosted_shards WHERE is_special = 2")
 
+	// Clean up any P2P swarm peers previously polluted into clients as 'pending' on RPC connect.
+	_, _ = db.Exec(`
+		DELETE FROM clients
+		WHERE status = 'pending'
+		  AND current_storage_size = 0
+		  AND public_key IN (SELECT public_key FROM peers)
+		  AND NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.client_id = clients.id)
+	`)
+
 	log.Println("Server database initialized successfully")
 	return db, nil
 }

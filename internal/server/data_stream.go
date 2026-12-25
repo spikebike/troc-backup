@@ -245,7 +245,7 @@ func (e *Engine) authorizeClientRead(ctx context.Context, pubKeyHex string) erro
 	if pubKeyHex == "insecure-local-client" {
 		return nil
 	}
-	if e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey {
+	if e.DB == nil && e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey {
 		return nil
 	}
 	status, _, _, err := e.AuthorizeClient(ctx, pubKeyHex)

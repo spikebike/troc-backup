@@ -840,13 +840,6 @@ func (e *Engine) AuthorizeAndCheckQuota(ctx context.Context, pubKeyHex string, i
 		return nil // Always allow insecure local testing
 	}
 
-	// Check if the caller is a known Peer (peers are allowed to backup their DBs to us)
-	var isPeer bool
-	err := e.DB.QueryRowContext(ctx, "SELECT 1 FROM peers WHERE public_key = ?", pubKeyHex).Scan(&isPeer)
-	if err == nil {
-		return nil // Peer is authorized (constrained by untrusted_peer_upload_limit during shard offer)
-	}
-
 	status, quota, current, err := e.AuthorizeClient(ctx, pubKeyHex)
 	if err != nil {
 		return err
@@ -865,24 +858,62 @@ func (e *Engine) AuthorizeAndCheckQuota(ctx context.Context, pubKeyHex string, i
 	return nil
 }
 
-// PrepareUpload checks which of the offered blobs the server already has.
-// It returns an UploadPlan containing indices of blobs that need to be uploaded.
-// OfferItems checks which of the offered items the server already has.
-func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
+// OfferClientItems checks which of the offered client blobs the server already has,
+// enforcing client authorization/quota and recording per-client blob_owners on dedup hits.
+func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
 	var totalSize int64
 	for _, b := range items {
 		totalSize += b.Size
 	}
 
-	// 1. Quota Check
-	isClient, _ := e.isClient(ctx, pubKey)
-	if isClient {
-		if err := e.AuthorizeAndCheckQuota(ctx, pubKey, totalSize); err != nil {
-			return rpc.UploadPlan{}, err
+	if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, totalSize); err != nil {
+		return rpc.UploadPlan{}, err
+	}
+
+	var plan rpc.UploadPlan
+	if len(items) == 0 {
+		return plan, nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for i, item := range items {
+		exists := e.HasItem(ctx, item.Hash)
+		if item.Size == 0 {
+			// Read-only client existence probe (used by `client backup --dry-run`):
+			// do not populate pendingItems or mutate blob_owners/ref_count/deleted_at.
+			if !exists {
+				plan.NeededIndices = append(plan.NeededIndices, int32(i))
+			}
+			continue
 		}
-	} else if pubKey != "" {
-		// Peer reciprocity check if not client
-		if err := e.checkPeerQuota(ctx, pubKey, totalSize); err != nil {
+		if !exists {
+			plan.NeededIndices = append(plan.NeededIndices, int32(i))
+			e.pendingItems[item.Hash] = item
+		} else {
+			// Record per-client ownership idempotently and keep ref_count exact
+			// (avoids inflating ref_count on client reset and tracks shared dedup owners).
+			_ = recordBlobOwnerExec(ctx, e.DB, item.Hash, clientPubKey)
+		}
+	}
+
+	if e.Verbose {
+		log.Printf("Offered %d client items, requesting %d missing items from %s", len(items), len(plan.NeededIndices), clientPubKey)
+	}
+	return plan, nil
+}
+
+// OfferPeerItems checks which of the offered peer shard pieces this server already
+// hosts for peerPubKey (including read-only Size==0 existence audits via AuditPeerPieces).
+func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
+	var totalSize int64
+	for _, b := range items {
+		totalSize += b.Size
+	}
+
+	if peerPubKey != "" {
+		if err := e.checkPeerQuota(ctx, peerPubKey, totalSize); err != nil {
 			return rpc.UploadPlan{}, err
 		}
 	}
@@ -892,75 +923,67 @@ func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Meta
 		return plan, nil
 	}
 
-	// 2. Existence Check (LOCKED for pendingItems update)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	peerID, _ := e.GetPeerIDByPubKey(ctx, peerPubKey)
 	for i, item := range items {
-		exists := false
-		if isClient {
-			exists = e.HasItem(ctx, item.Hash)
-			if item.Size == 0 {
-				// Read-only client existence probe (used by `client backup --dry-run`):
-				// do not populate pendingItems or mutate blob_owners/ref_count/deleted_at.
-				if !exists {
-					plan.NeededIndices = append(plan.NeededIndices, int32(i))
-				}
-				continue
-			}
-		} else if item.Size == 0 {
+		if item.Size == 0 {
 			// Read-only peer existence audit (used when a peer reconnects after
 			// an outage/hardware wipe to quickly detect all lost pieces in 1 RTT).
-			peerID, _ := e.GetPeerIDByPubKey(ctx, pubKey)
+			existsForPeer := false
 			if peerID > 0 {
-				var existsForPeer bool
 				_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)", item.Hash, peerID).Scan(&existsForPeer)
-				exists = existsForPeer
 			}
-			if !exists {
+			if !existsForPeer {
 				plan.NeededIndices = append(plan.NeededIndices, int32(i))
 			}
 			continue
-		} else {
-			// Peer existence and deduplication check
-			var existsGlobally bool
-			// Check if we have this hash anywhere in hosted_shards (from any peer)
-			e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ?)", item.Hash).Scan(&existsGlobally)
+		}
 
-			if existsGlobally {
-				peerID, _ := e.GetPeerIDByPubKey(ctx, pubKey)
-				if peerID > 0 {
-					// Use UPSERT to increment ref_count if already exists for this peer,
-					// or insert a new record with ref_count=1 if it doesn't.
-					_, err := e.DB.ExecContext(ctx,
-						`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-						 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
-						item.Hash, item.Size, peerID, item.IsSpecial, item.PieceIndex, item.ParentShardHash, item.SequenceNumber, item.TotalPieces)
-					if err == nil {
-						// Update peer metrics
-						_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?", item.Size, peerID)
-						exists = true
-					}
-				}
+		exists := false
+		var existsGlobally bool
+		_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ?)", item.Hash).Scan(&existsGlobally)
+		if existsGlobally && peerID > 0 {
+			_, err := e.DB.ExecContext(ctx,
+				`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+				 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
+				item.Hash, item.Size, peerID, item.IsSpecial, item.PieceIndex, item.ParentShardHash, item.SequenceNumber, item.TotalPieces)
+			if err == nil {
+				_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?", item.Size, peerID)
+				exists = true
 			}
 		}
 
 		if !exists {
 			plan.NeededIndices = append(plan.NeededIndices, int32(i))
 			e.pendingItems[item.Hash] = item
-		} else if isClient {
-			// Record per-client ownership idempotently and keep ref_count exact
-			// (avoids inflating ref_count on client reset and tracks shared dedup owners).
-			_ = recordBlobOwnerExec(ctx, e.DB, item.Hash, pubKey)
 		}
 	}
 
 	if e.Verbose {
-		log.Printf("Offered %d items, requesting %d missing items from %s", len(items), len(plan.NeededIndices), pubKey)
+		log.Printf("Offered %d peer items, requesting %d missing items from %s", len(items), len(plan.NeededIndices), peerPubKey)
 	}
-
 	return plan, nil
+}
+
+// OfferItems dispatches direct Go callers to OfferPeerItems or OfferClientItems.
+// Network RPC handlers call OfferClientItems (BackupServer) and OfferPeerItems (PeerNode) directly.
+func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
+	if len(items) > 0 && items[0].Type == 1 {
+		return e.OfferPeerItems(ctx, pubKey, items)
+	}
+	isClient, _ := e.isClient(ctx, pubKey)
+	if isClient {
+		return e.OfferClientItems(ctx, pubKey, items)
+	}
+	if pubKey != "" {
+		if _, err := e.GetPeerIDByPubKey(ctx, pubKey); err == nil {
+			return e.OfferPeerItems(ctx, pubKey, items)
+		}
+	}
+	return e.OfferClientItems(ctx, pubKey, items)
 }
 
 func (e *Engine) isClient(ctx context.Context, pubKey string) (bool, error) {
@@ -2398,15 +2421,16 @@ func (e *Engine) ListAllItems(ctx context.Context, clientPubKey string) ([]strin
 	return hashes, rows.Err()
 }
 
-// ListSpecialItems returns metadata for all special items (client-server data path).
-func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Metadata, error) {
-	// First check if it's a client
-	var isClient bool
-	e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM clients WHERE public_key = ?)", pubKey).Scan(&isClient)
+// ListClientSpecialItems returns metadata for all special recovery bundles owned by clientPubKey.
+func (e *Engine) ListClientSpecialItems(ctx context.Context, clientPubKey string) ([]rpc.Metadata, error) {
+	clientID, hasOwnerID, err := resolveBlobOwnerID(ctx, e.DB, clientPubKey)
+	if err != nil {
+		return nil, err
+	}
 
-	if isClient || pubKey == "insecure-local-client" {
-		clientID, _, _ := resolveBlobOwnerID(ctx, e.DB, pubKey)
-		rows, err := e.DB.QueryContext(ctx, `
+	var rows *sql.Rows
+	if hasOwnerID {
+		rows, err = e.DB.QueryContext(ctx, `
 			SELECT b.hash, b.size, b.special
 			FROM blobs b
 			WHERE b.special = 1 AND b.deleted_at IS NULL
@@ -2416,23 +2440,34 @@ func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Met
 			  )
 			ORDER BY b.created_at ASC, b.rowid ASC
 		`, clientID)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var items []rpc.Metadata
-		for rows.Next() {
-			var m rpc.Metadata
-			if err := rows.Scan(&m.Hash, &m.Size, &m.IsSpecial); err == nil {
-				m.Type = 0 // ClientBlob
-				items = append(items, m)
-			}
-		}
-		return items, nil
+	} else {
+		// Never substitute clientID=0 when hasOwnerID==false (0 is reserved for OwnerIDSystemSelfBackup).
+		rows, err = e.DB.QueryContext(ctx, `
+			SELECT b.hash, b.size, b.special
+			FROM blobs b
+			WHERE b.special = 1 AND b.deleted_at IS NULL
+			  AND NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash)
+			ORDER BY b.created_at ASC, b.rowid ASC
+		`)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []rpc.Metadata
+	for rows.Next() {
+		var m rpc.Metadata
+		if err := rows.Scan(&m.Hash, &m.Size, &m.IsSpecial); err == nil {
+			m.Type = 0 // ClientBlob
+			items = append(items, m)
+		}
+	}
+	return items, rows.Err()
+}
 
-	// Otherwise treat as a peer
-	rows, err := e.DB.QueryContext(ctx, "SELECT hash, size, piece_index, parent_shard_hash, sequence, total_pieces FROM hosted_shards WHERE peer_id = (SELECT id FROM peers WHERE public_key = ?) AND is_special = 1", pubKey)
+// ListPeerSpecialItems returns metadata for mirrored special recovery shards hosted on behalf of peerPubKey.
+func (e *Engine) ListPeerSpecialItems(ctx context.Context, peerPubKey string) ([]rpc.Metadata, error) {
+	rows, err := e.DB.QueryContext(ctx, "SELECT hash, size, piece_index, parent_shard_hash, sequence, total_pieces FROM hosted_shards WHERE peer_id = (SELECT id FROM peers WHERE public_key = ?) AND is_special = 1", peerPubKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query special pieces: %w", err)
 	}
@@ -2447,7 +2482,18 @@ func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Met
 			items = append(items, m)
 		}
 	}
-	return items, nil
+	return items, rows.Err()
+}
+
+// ListSpecialItems dispatches direct Go callers to ListClientSpecialItems or ListPeerSpecialItems.
+// Network RPC handlers call ListClientSpecialItems (BackupServer) and ListPeerSpecialItems (PeerNode) directly.
+func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Metadata, error) {
+	var isClient bool
+	_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM clients WHERE public_key = ?)", pubKey).Scan(&isClient)
+	if isClient || pubKey == "insecure-local-client" {
+		return e.ListClientSpecialItems(ctx, pubKey)
+	}
+	return e.ListPeerSpecialItems(ctx, pubKey)
 }
 
 // encodeShard applies Reed-Solomon erasure coding to a sealed shard.

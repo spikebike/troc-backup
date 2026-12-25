@@ -503,19 +503,23 @@ func main() {
 		throttledStream := engine.NewThrottledStream(streamCtx, pqConn)
 		defer throttledStream.Close()
 
-		// 1. Identify if it's a known client
-		status, quota, current, _ := engine.AuthorizeClient(streamCtx, pubKeyHex)
+		// 1. Non-mutating lookup if it's an already-known client (client auto-registration
+		// happens lazily on BackupServer RPCs so P2P peers and TOFU probes do not pollute clients).
+		isKnownClient, status, quota, current := engine.LookupClientAuth(streamCtx, pubKeyHex)
 
 		// 2. Create combined handler that serves both roles
-		// Identification is lazy: peer registration happens on Announce or OfferShards
 		combinedHandler := server.NewRPCHandler(engine, pubKeyHex)
 
 		// Create a single bootstrap client that implements both via NewServer() helper
 		bootstrapClient := capnp.NewClient(combinedHandler.NewServer())
 
 		if extraVerbose {
+			roleStatus := status
+			if !isKnownClient {
+				roleStatus = "peer/unregistered"
+			}
 			log.Printf("Identified %s stream from %s... (client_status=%s, quota=%d/%d MB)",
-				s.Protocol(), pubKeyHex[:16], status, current/(1024*1024), quota/(1024*1024))
+				s.Protocol(), pubKeyHex[:16], roleStatus, current/(1024*1024), quota/(1024*1024))
 			log.Printf("Public Key: %s", pubKeyHex)
 		}
 

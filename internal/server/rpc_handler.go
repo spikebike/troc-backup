@@ -84,7 +84,7 @@ type peerNodeAdapter struct{ *RPCHandler }
 
 func (a *backupServerAdapter) OfferItems(ctx context.Context, call rpc.BackupServer_offerItems) error {
 	list, _ := call.Args().Items()
-	plan, err := a.engine.OfferItems(ctx, a.clientPubKey, a.decodeMetadataList(list))
+	plan, err := a.engine.OfferClientItems(ctx, a.clientPubKey, a.decodeMetadataList(list))
 	if err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func (a *backupServerAdapter) ListSpecialItems(ctx context.Context, call rpc.Bac
 	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
 		return err
 	}
-	items, err := a.engine.ListSpecialItems(ctx, a.clientPubKey)
+	items, err := a.engine.ListClientSpecialItems(ctx, a.clientPubKey)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func (a *backupServerAdapter) DownloadItems(ctx context.Context, call rpc.Backup
 	}
 	list, _ := call.Args().Checksums()
 	hashes := a.decodeChecksumList(list)
-	found, missing, err := a.engine.GetItems(ctx, hashes)
+	found, missing, err := a.engine.GetItemsForClient(ctx, a.clientPubKey, hashes)
 	if err != nil {
 		return err
 	}
@@ -365,7 +365,7 @@ func (a *backupServerAdapter) SealActiveShard(ctx context.Context, call rpc.Back
 
 func (a *peerNodeAdapter) OfferItems(ctx context.Context, call rpc.PeerNode_offerItems) error {
 	list, _ := call.Args().Items()
-	plan, err := a.engine.OfferItems(ctx, a.clientPubKey, a.decodeMetadataList(list))
+	plan, err := a.engine.OfferPeerItems(ctx, a.clientPubKey, a.decodeMetadataList(list))
 	if err != nil {
 		return err
 	}
@@ -405,7 +405,7 @@ func (a *peerNodeAdapter) ReleasePiece(ctx context.Context, call rpc.PeerNode_re
 }
 
 func (a *peerNodeAdapter) ListSpecialItems(ctx context.Context, call rpc.PeerNode_listSpecialItems) error {
-	items, err := a.engine.ListSpecialItems(ctx, a.clientPubKey)
+	items, err := a.engine.ListPeerSpecialItems(ctx, a.clientPubKey)
 	if err != nil {
 		return err
 	}

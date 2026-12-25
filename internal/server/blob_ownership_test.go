@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"testing"
 
+	capnp "capnproto.org/go/capnp/v3"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/rpc"
 )
@@ -275,4 +277,233 @@ func TestBlobOwnersSchemaUsesClientIDAndMigratesLegacyDB(t *testing.T) {
 	checkOwner("h_client", 7, false)
 	checkOwner("h_sys", OwnerIDSystemSelfBackup, false)
 	checkOwner("h_local", OwnerIDInsecureLocal, true)
+}
+
+func TestBugACapnpDownloadIsolationAndClientPeerRoleSeparation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "server.db")
+
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	const (
+		adminPK   = "3076301006072a8648ce3d020106052b8104002203620004admin0000000000000000001"
+		clientAPK = "3076301006072a8648ce3d020106052b8104002203620004clienta00000000000000001"
+		clientBPK = "3076301006072a8648ce3d020106052b8104002203620004clientb00000000000000001"
+		peerBPK   = "3076301006072a8648ce3d020106052b8104002203620004peerb0000000000000000001"
+	)
+
+	eng := NewEngine(EngineConfig{
+		DB:             db,
+		SQLitePath:     dbPath,
+		BlobStoreDir:   filepath.Join(dir, "blobs"),
+		SpoolDir:       filepath.Join(dir, "spool"),
+		QueueDir:       filepath.Join(dir, "queue"),
+		DataShards:     2,
+		ParityShards:   1,
+		ShardSize:      64 * 1024,
+		KeepLocalCopy:  true,
+		StandaloneMode: true,
+		MasterKey:      bytes.Repeat([]byte{0x33}, 32),
+		AdminPublicKey: adminPK,
+	})
+	defer eng.Wait()
+
+	for _, pk := range []string{clientAPK, clientBPK} {
+		if _, err := db.Exec(`INSERT INTO clients (public_key, status, max_storage_size) VALUES (?, 'trusted', 0)`, pk); err != nil {
+			t.Fatalf("seed client: %v", err)
+		}
+	}
+
+	// Run server self-backup first so an OwnerIDSystemSelfBackup (client_id=0, special=1) blob exists.
+	eng.RunSelfBackup(ctx)
+	eng.Wait()
+
+	var sysSelfBackupHash string
+	if err := db.QueryRow(`SELECT blob_hash FROM blob_owners WHERE client_id = ? LIMIT 1`, OwnerIDSystemSelfBackup).Scan(&sysSelfBackupHash); err != nil {
+		t.Fatalf("expected OwnerIDSystemSelfBackup blob: %v", err)
+	}
+
+	// Fresh admin calling BackupServer.ListSpecialItems before ever uploading must NOT see OwnerIDSystemSelfBackup (client_id=0)!
+	adminServerStub := rpc.BackupServer(capnp.NewClient(NewRPCHandler(eng, adminPK).NewServer()))
+	defer adminServerStub.Release()
+	adminSpecFut, adminSpecRel := adminServerStub.ListSpecialItems(ctx, nil)
+	adminSpecRes, err := adminSpecFut.Struct()
+	if err != nil {
+		adminSpecRel()
+		t.Fatalf("admin ListSpecialItems: %v", err)
+	}
+	adminSpecItems, _ := adminSpecRes.Items()
+	if adminSpecItems.Len() != 0 {
+		adminSpecRel()
+		t.Fatalf("fresh admin must NOT match OwnerIDSystemSelfBackup (client_id=0), got %d item(s)", adminSpecItems.Len())
+	}
+	adminSpecRel()
+
+	// Seed Client A private blob, shared A+B blob, and Client A special recovery blob.
+	makeBlob := func(s string, special bool) rpc.ItemData {
+		b := []byte(s)
+		h := hex.EncodeToString(crypto.Hash(b))
+		return rpc.ItemData{Meta: rpc.Metadata{Hash: h, Size: int64(len(b)), IsSpecial: special}, Data: b}
+	}
+	privA := makeBlob("secret-only-client-A", false)
+	specA := makeBlob("recovery-bundle-only-client-A", true)
+	sharedAB := makeBlob("shared-chunk-A-and-B", false)
+
+	for _, it := range []rpc.ItemData{privA, specA, sharedAB} {
+		if _, err := eng.OfferClientItems(ctx, clientAPK, []rpc.Metadata{it.Meta}); err != nil {
+			t.Fatalf("OfferClientItems A: %v", err)
+		}
+		if err := eng.IngestItems(ctx, clientAPK, []rpc.ItemData{it}, false); err != nil {
+			t.Fatalf("IngestItems A: %v", err)
+		}
+	}
+	if _, err := eng.OfferClientItems(ctx, clientBPK, []rpc.Metadata{sharedAB.Meta}); err != nil {
+		t.Fatalf("OfferClientItems B shared: %v", err)
+	}
+
+	// 1. Cap'n Proto BackupServer.DownloadItems RPC MUST enforce per-client blob_owners isolation!
+	clientBStub := rpc.BackupServer(capnp.NewClient(NewRPCHandler(eng, clientBPK).NewServer()))
+	defer clientBStub.Release()
+
+	wantRequested := []string{privA.Meta.Hash, specA.Meta.Hash, sysSelfBackupHash, sharedAB.Meta.Hash}
+	dlFut, dlRel := clientBStub.DownloadItems(ctx, func(p rpc.BackupServer_downloadItems_Params) error {
+		cs, err := p.NewChecksums(int32(len(wantRequested)))
+		if err != nil {
+			return err
+		}
+		for i, h := range wantRequested {
+			hb, _ := hex.DecodeString(h)
+			_ = cs.Set(i, hb)
+		}
+		return nil
+	})
+	defer dlRel()
+
+	dlRes, err := dlFut.Struct()
+	if err != nil {
+		t.Fatalf("BackupServer.DownloadItems(B): %v", err)
+	}
+	gotItems, _ := dlRes.Items()
+	gotMissing, _ := dlRes.Missing()
+	if gotItems.Len() != 1 {
+		t.Fatalf("security violation: Client B received %d items via Cap'n Proto DownloadItems, want strictly 1 (sharedAB only)", gotItems.Len())
+	}
+	retMeta, _ := gotItems.At(0).Meta()
+	retHashBytes, _ := retMeta.Checksum()
+	if hex.EncodeToString(retHashBytes) != sharedAB.Meta.Hash {
+		t.Fatalf("unexpected item returned to Client B: %x", retHashBytes)
+	}
+	if gotMissing.Len() != 3 {
+		t.Fatalf("expected 3 denied hashes reported missing to Client B, got %d", gotMissing.Len())
+	}
+
+	// 2. Incoming P2P peer connection (LookupClientAuth + PeerNode.Announce) must NOT pollute clients,
+	//    must NOT pass client upload auth, and PeerNode.ListSpecialItems / PeerNode.OfferItems must
+	//    operate on hosted_shards (never client blobs), even if a peer row also exists in clients!
+	if exists, _, _, _ := eng.LookupClientAuth(ctx, peerBPK); exists {
+		t.Fatalf("expected unknown peer not to exist in clients")
+	}
+	peerID, err := eng.AnnouncePeer(ctx, peerBPK, "/ip4/203.0.113.10/tcp/8080", "peer-b", "dht")
+	if err != nil || peerID <= 0 {
+		t.Fatalf("AnnouncePeer: id=%d err=%v", peerID, err)
+	}
+
+	// Known P2P peer attempting client BackupServer uploads MUST be rejected AND must not insert into clients!
+	peerAsClientStub := rpc.BackupServer(capnp.NewClient(NewRPCHandler(eng, peerBPK).NewServer()))
+	defer peerAsClientStub.Release()
+	evilBlob := makeBlob("unapproved-peer-posing-as-client", false)
+	if err := eng.AuthorizeAndCheckQuota(ctx, peerBPK, int64(len(evilBlob.Data))); err == nil {
+		t.Fatalf("security violation: unapproved P2P peer passed AuthorizeAndCheckQuota for client blobs")
+	}
+	offerFut, offerRel := peerAsClientStub.OfferItems(ctx, func(p rpc.BackupServer_offerItems_Params) error {
+		list, _ := p.NewItems(1)
+		cm, _ := rpc.MetadataToCapnp(p.Segment(), evilBlob.Meta)
+		_ = list.Set(0, cm)
+		return nil
+	})
+	if _, err := offerFut.Struct(); err == nil {
+		offerRel()
+		t.Fatalf("security violation: P2P peer allowed to call BackupServer.OfferItems as a client")
+	}
+	offerRel()
+
+	var peerInClients int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM clients WHERE public_key = ?`, peerBPK).Scan(&peerInClients)
+	if peerInClients != 0 {
+		t.Fatalf("expected 0 rows in clients for P2P peer, got %d", peerInClients)
+	}
+
+	// Host a regular piece and a special mirrored rescue shard on behalf of Peer B.
+	hostedRegularHash := hex.EncodeToString(crypto.Hash([]byte("peer-b-hosted-rs-piece")))
+	hostedRescueHash := hex.EncodeToString(crypto.Hash([]byte("peer-b-hosted-rescue-shard")))
+	if _, err := db.Exec(`
+		INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
+		VALUES (?, 1024, ?, 0, 2, 'parent-rs', 100, 14, 1),
+		       (?, 2048, ?, 1, 0, 'parent-rescue', 777, 1, 1)
+	`, hostedRegularHash, peerID, hostedRescueHash, peerID); err != nil {
+		t.Fatalf("seed hosted_shards: %v", err)
+	}
+
+	// Even if a legacy database had polluted peerBPK into clients as 'pending', PeerNode RPCs MUST still query hosted_shards!
+	if _, err := db.Exec(`INSERT INTO clients (public_key, status, max_storage_size) VALUES (?, 'pending', 0)`, peerBPK); err != nil {
+		t.Fatalf("simulate legacy polluted clients row: %v", err)
+	}
+
+	peerNodeStub := rpc.PeerNode(capnp.NewClient(NewRPCHandler(eng, peerBPK).NewServer()))
+	defer peerNodeStub.Release()
+
+	// 2a. PeerNode.ListSpecialItems (used by `server recover`) returns Peer B's rescue shard!
+	pSpecFut, pSpecRel := peerNodeStub.ListSpecialItems(ctx, nil)
+	pSpecRes, err := pSpecFut.Struct()
+	if err != nil {
+		pSpecRel()
+		t.Fatalf("PeerNode.ListSpecialItems: %v", err)
+	}
+	pSpecList, _ := pSpecRes.Items()
+	if pSpecList.Len() != 1 {
+		pSpecRel()
+		t.Fatalf("expected PeerNode.ListSpecialItems to return 1 hosted rescue shard even with legacy clients row, got %d", pSpecList.Len())
+	}
+	gotRescueMeta := rpc.MetadataFromCapnp(pSpecList.At(0))
+	pSpecRel()
+	if gotRescueMeta.Hash != hostedRescueHash || gotRescueMeta.SequenceNumber != 777 {
+		t.Fatalf("unexpected hosted rescue metadata: %+v", gotRescueMeta)
+	}
+
+	// 2b. PeerNode.OfferItems with Size==0 (used by AuditPeerPieces) checks hosted_shards, returning 0 missing!
+	auditFut, auditRel := peerNodeStub.OfferItems(ctx, func(p rpc.PeerNode_offerItems_Params) error {
+		list, _ := p.NewItems(2)
+		cm0, _ := rpc.MetadataToCapnp(p.Segment(), rpc.Metadata{Hash: hostedRegularHash, Size: 0, Type: 1})
+		cm1, _ := rpc.MetadataToCapnp(p.Segment(), rpc.Metadata{Hash: hostedRescueHash, Size: 0, Type: 1})
+		_ = list.Set(0, cm0)
+		_ = list.Set(1, cm1)
+		return nil
+	})
+	auditRes, err := auditFut.Struct()
+	if err != nil {
+		auditRel()
+		t.Fatalf("PeerNode.OfferItems audit: %v", err)
+	}
+	neededAudit, _ := auditRes.NeededIndices()
+	if neededAudit.Len() != 0 {
+		auditRel()
+		t.Fatalf("AuditPeerPieces via PeerNode.OfferItems falsely reported hosted pieces missing: len=%d", neededAudit.Len())
+	}
+	auditRel()
+
+	// 3. Re-running InitDB cleans up the legacy polluted 'pending' peer row from clients automatically!
+	reopenedDB, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("reopen InitDB: %v", err)
+	}
+	defer reopenedDB.Close()
+	_ = reopenedDB.QueryRow(`SELECT COUNT(*) FROM clients WHERE public_key = ?`, peerBPK).Scan(&peerInClients)
+	if peerInClients != 0 {
+		t.Fatalf("expected InitDB migration to purge legacy polluted 'pending' peer row from clients, still got %d", peerInClients)
+	}
 }
