@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -297,6 +298,42 @@ func resolvePeerViaDHT(ctx context.Context, h host.Host, target peer.ID, bootstr
 	return kademliaDHT.FindPeer(ctx, target)
 }
 
+const (
+	// maxRecoveryZstdWindowBytes caps Zstd decoder window/memory allocations when
+	// unpacking recovery bundles (64 MiB).
+	maxRecoveryZstdWindowBytes uint64 = 64 << 20
+	// maxRecoveryBundleEntryBytes caps any single tar entry extracted from a
+	// recovery bundle (4 GiB) so a malformed stream cannot exhaust disk space.
+	maxRecoveryBundleEntryBytes int64 = 4 << 30
+)
+
+func newBoundedRecoveryZstdReader(r io.Reader) (*zstd.Decoder, error) {
+	return zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(maxRecoveryZstdWindowBytes),
+		zstd.WithDecoderMaxWindow(maxRecoveryZstdWindowBytes),
+	)
+}
+
+// writePrivateFile0600 writes data to path with strict 0600 permissions,
+// refusing to follow terminal symlinks and tightening permissions on pre-existing
+// files before writing any secret bytes.
+func writePrivateFile0600(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // WriteClientConfig persists cfg as YAML with owner-only (0600) permissions
 // and a concise header noting key-safety and exclusion tips.
 func WriteClientConfig(path string, cfg *config.ClientConfig) error {
@@ -313,7 +350,7 @@ func WriteClientConfig(path string, cfg *config.ClientConfig) error {
 		"# Keep this file mode 0600. Back up your 24-word recovery phrase offline (no keys = no decryption).\n" +
 		"# Run 'client backup --dry-run' to preview uploads and top churn directories; 'client churn' inspects backup.db.\n\n"
 	out := append([]byte(header), data...)
-	return os.WriteFile(path, out, 0600)
+	return writePrivateFile0600(path, out)
 }
 
 // RecoveryBundleInfo describes one MAC-verified client metadata recovery bundle
@@ -366,7 +403,7 @@ func ListClientRecoveryBundles(ctx context.Context, rpcClient RPCClient, masterK
 		if decErr != nil {
 			continue
 		}
-		zr, zErr := zstd.NewReader(bytes.NewReader(dec))
+		zr, zErr := newBoundedRecoveryZstdReader(bytes.NewReader(dec))
 		if zErr != nil {
 			continue
 		}
@@ -478,7 +515,7 @@ func RecoverClientBundleVersion(ctx context.Context, rpcClient RPCClient, master
 		return "", "", false, fmt.Errorf("decrypt recovery bundle: %w", err)
 	}
 
-	decoder, err := zstd.NewReader(bytes.NewReader(dec))
+	decoder, err := newBoundedRecoveryZstdReader(bytes.NewReader(dec))
 	if err != nil {
 		return "", "", false, fmt.Errorf("zstd init: %w", err)
 	}
@@ -501,16 +538,31 @@ func RecoverClientBundleVersion(ctx context.Context, rpcClient RPCClient, master
 		if cleanName == "" || cleanName == "." || cleanName == ".." {
 			continue
 		}
+		if hdr.Size > maxRecoveryBundleEntryBytes {
+			return "", "", false, fmt.Errorf("recovery bundle entry %s size %d exceeds maximum %d", cleanName, hdr.Size, maxRecoveryBundleEntryBytes)
+		}
 		outPath := filepath.Join(destDir, cleanName)
-		outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			return "", "", false, fmt.Errorf("create %s: %w", outPath, err)
 		}
-		if _, err := io.Copy(outFile, tr); err != nil {
-			outFile.Close()
+		if err := outFile.Chmod(0600); err != nil {
+			_ = outFile.Close()
+			return "", "", false, fmt.Errorf("chmod %s: %w", outPath, err)
+		}
+		written, err := io.Copy(outFile, io.LimitReader(tr, maxRecoveryBundleEntryBytes+1))
+		if err != nil {
+			_ = outFile.Close()
 			return "", "", false, fmt.Errorf("write %s: %w", outPath, err)
 		}
-		outFile.Close()
+		if written > maxRecoveryBundleEntryBytes {
+			_ = outFile.Close()
+			_ = os.Remove(outPath)
+			return "", "", false, fmt.Errorf("recovery bundle entry %s exceeded maximum size %d", cleanName, maxRecoveryBundleEntryBytes)
+		}
+		if err := outFile.Close(); err != nil {
+			return "", "", false, fmt.Errorf("close %s: %w", outPath, err)
+		}
 
 		if strings.HasSuffix(cleanName, ".db") {
 			recoveredDBPath = outPath
@@ -916,7 +968,7 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 			if readErr != nil {
 				return nil, fmt.Errorf("read recovered db: %w", readErr)
 			}
-			if writeErr := os.WriteFile(opts.DBPath, dbBytes, 0600); writeErr != nil {
+			if writeErr := writePrivateFile0600(opts.DBPath, dbBytes); writeErr != nil {
 				return nil, fmt.Errorf("write recovered db to %s: %w", opts.DBPath, writeErr)
 			}
 		}

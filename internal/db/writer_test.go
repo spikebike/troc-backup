@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -187,5 +188,53 @@ func TestInitClientDBMigratesFileBlobsCompressedDefault(t *testing.T) {
 	}
 	if deletedAt.Valid {
 		t.Fatalf("expected legacy active files row to default deleted_at=NULL, got %q", deletedAt.String)
+	}
+}
+
+func TestInitClientDBEnforces0600Permissions(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "backup.db")
+
+	// 1. Fresh DB creation must be strictly 0600 (along with -wal/-shm sidecars if present).
+	database, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB fresh: %v", err)
+	}
+	if _, err := database.Exec("INSERT INTO backups (start_time, status) VALUES (CURRENT_TIMESTAMP, 'completed')"); err != nil {
+		database.Close()
+		t.Fatalf("insert row: %v", err)
+	}
+	for _, candidate := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		fi, statErr := os.Stat(candidate)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil {
+			database.Close()
+			t.Fatalf("stat %s: %v", candidate, statErr)
+		}
+		if perm := fi.Mode().Perm(); perm != 0600 {
+			database.Close()
+			t.Fatalf("expected %s permissions 0600, got %04o", candidate, perm)
+		}
+	}
+	_ = database.Close()
+
+	// 2. Pre-existing world-readable 0644 backup.db must be automatically tightened to 0600 on open.
+	if err := os.Chmod(dbPath, 0644); err != nil {
+		t.Fatalf("chmod 0644: %v", err)
+	}
+	reopened, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat reopened db: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0600 {
+		t.Fatalf("expected reopened %s tightened from 0644 to 0600, got %04o", dbPath, perm)
 	}
 }

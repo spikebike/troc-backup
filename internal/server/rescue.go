@@ -111,8 +111,16 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		return fmt.Errorf("bundle decryption failed (wrong mnemonic or corruption): %w", err)
 	}
 
-	// 5. Unpack Bundle
-	decoder, err := zstd.NewReader(bytes.NewReader(decryptedBundle))
+	// 5. Unpack Bundle (bound Zstd window/memory and per-entry size against malformed streams)
+	const (
+		maxRescueZstdWindow uint64 = 64 << 20
+		maxRescueEntryBytes int64  = 4 << 30
+	)
+	decoder, err := zstd.NewReader(bytes.NewReader(decryptedBundle),
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(maxRescueZstdWindow),
+		zstd.WithDecoderMaxWindow(maxRescueZstdWindow),
+	)
 	if err != nil {
 		return fmt.Errorf("zstd init failed: %w", err)
 	}
@@ -137,6 +145,9 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		if cleanName == "" || cleanName == "." || cleanName == ".." {
 			continue
 		}
+		if hdr.Size > maxRescueEntryBytes {
+			return fmt.Errorf("recovered entry %s size %d exceeds maximum %d", cleanName, hdr.Size, maxRescueEntryBytes)
+		}
 		outPath := filepath.Join(destDir, cleanName)
 		perm := os.FileMode(0644)
 		if cleanName == "server.yaml" || cleanName == "server.db" {
@@ -146,10 +157,20 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		if err != nil {
 			return fmt.Errorf("failed to create recovered file %s: %w", outPath, err)
 		}
-		
-		if _, err := io.Copy(outFile, tr); err != nil {
+		if err := outFile.Chmod(perm); err != nil {
+			outFile.Close()
+			return fmt.Errorf("failed to chmod %s: %w", outPath, err)
+		}
+
+		written, err := io.Copy(outFile, io.LimitReader(tr, maxRescueEntryBytes+1))
+		if err != nil {
 			outFile.Close()
 			return fmt.Errorf("failed to write data to %s: %w", outPath, err)
+		}
+		if written > maxRescueEntryBytes {
+			outFile.Close()
+			_ = os.Remove(outPath)
+			return fmt.Errorf("recovered entry %s exceeded maximum size %d", cleanName, maxRescueEntryBytes)
 		}
 		outFile.Close()
 		

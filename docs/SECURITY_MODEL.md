@@ -62,6 +62,14 @@ If ransomware compromises a desktop (obtaining its local `client.yaml` with `hos
 
 ---
 
+## Local Defense-in-Depth Hardening
+
+- **Owner-only (`0600`) local permissions:** `client.yaml`, `server.yaml`, `backup.db` (including `-wal`/`-shm` sidecars), and extracted recovery bundles enforce `0600` permissions on creation and automatically tighten pre-existing looser permissions on open/overwrite. During `client restore`, output files are created `0600` while streaming and decrypting chunks, and only receive their recorded POSIX permissions after full-file size and BLAKE3 plaintext checksum verification succeeds.
+- **TOCTOU & symlink containment:** Regular files are opened with `O_NOFOLLOW` on both backup (preventing `Lstat`→`open` symlink swaps outside the backup root or hangs on swapped FIFOs) and restore/config writes (preventing writes through pre-existing terminal or parent symlinks). Files modified in-place mid-read are retried once and skipped if still mutating so torn multi-chunk snapshots are never committed to `backup.db`.
+- **Bounded decompression memory:** Zstandard decoders on restore and recovery cap window and per-chunk decoded memory (`64 MiB` default per chunk, scaling if a larger `crypto.block_size_bytes` is configured) and bound extracted recovery bundle entries (`4 GiB`), preventing decompression bombs from exhausting memory or disk.
+
+---
+
 ## See Also
 - [Client Commands & Provisioning](CLIENT_COMMANDS.md)
 - [Client Configuration (`client.yaml`)](CLIENT_CONFIG.md)

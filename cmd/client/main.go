@@ -1156,6 +1156,9 @@ func main() {
 		}
 
 		restorer := client.NewRestorer(database, rpcClient, dataKey, restoreDir, verbose)
+		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
+			restorer.SetMaxChunkBytes(uint64(cfg.Crypto.BlockSizeBytes))
+		}
 
 		ctx := context.Background()
 		absTarget, err := filepath.Abs(target)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"p2p-backup/internal/config"
+	"p2p-backup/internal/crypto"
 	clientdb "p2p-backup/internal/db"
 )
 
@@ -886,5 +889,193 @@ func TestRestorerConcurrentMultiFileAndStreamingEdgeCases(t *testing.T) {
 				t.Fatalf("expected 14 identical restored entries (%s), got %+v", name, rep)
 			}
 		})
+	}
+}
+
+type inspectMidStreamPermRPC struct {
+	*memBlobRPC
+	watchPath   string
+	midReadPerm atomic.Uint32
+}
+
+func (m *inspectMidStreamPermRPC) DownloadItemsStreamed(ctx context.Context, hashes []string, onBlob func(hash string, data []byte) error) ([]string, error) {
+	if fi, err := os.Lstat(m.watchPath); err == nil {
+		m.midReadPerm.Store(uint32(fi.Mode().Perm()))
+	}
+	var missing []string
+	for _, h := range hashes {
+		m.mu.Lock()
+		data, ok := m.blobs[h]
+		m.mu.Unlock()
+		if !ok {
+			missing = append(missing, h)
+			continue
+		}
+		if err := onBlob(h, data); err != nil {
+			return nil, err
+		}
+	}
+	return missing, nil
+}
+
+func TestWriteClientConfigEnforces0600AndRejectsSymlink(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Overwriting a pre-existing 0644 client.yaml must tighten permissions to 0600.
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	if err := os.WriteFile(cfgPath, []byte("old: true\n"), 0644); err != nil {
+		t.Fatalf("seed 0644 client.yaml: %v", err)
+	}
+	if err := os.Chmod(cfgPath, 0644); err != nil {
+		t.Fatalf("chmod 0644: %v", err)
+	}
+
+	if err := WriteClientConfig(cfgPath, &config.ClientConfig{Mnemonic: "test mnemonic phrase"}); err != nil {
+		t.Fatalf("WriteClientConfig: %v", err)
+	}
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat client.yaml: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0600 {
+		t.Fatalf("expected client.yaml tightened to 0600, got %04o", perm)
+	}
+
+	// 2. Writing to a symlink path must be rejected (O_NOFOLLOW) without writing secrets to target.
+	outsideTarget := filepath.Join(tmp, "target.txt")
+	if err := os.WriteFile(outsideTarget, []byte("untouched"), 0644); err != nil {
+		t.Fatalf("write outsideTarget: %v", err)
+	}
+	linkCfg := filepath.Join(tmp, "symlink_client.yaml")
+	if err := os.Symlink(outsideTarget, linkCfg); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := WriteClientConfig(linkCfg, &config.ClientConfig{Mnemonic: "secret mnemonic"}); err == nil {
+		t.Fatalf("expected WriteClientConfig to reject terminal symlink")
+	}
+	gotTarget, _ := os.ReadFile(outsideTarget)
+	if string(gotTarget) != "untouched" {
+		t.Fatalf("expected symlink target untouched, got %q", string(gotTarget))
+	}
+}
+
+func TestRestorerPrivate0600CreationAndZstdDecompressionCap(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+
+	key := bytes.Repeat([]byte{0x5A}, 32)
+	database, err := clientdb.InitClientDB(filepath.Join(tmp, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	baseRPC := newMemBlobRPC()
+
+	// Back up a real 0644 file so we can verify it is created 0600 while streaming
+	// and only chmodded to 0644 after full checksum verification succeeds.
+	pubFile := filepath.Join(srcDir, "public_after_verify.txt")
+	pubPayload := []byte("hello defense-in-depth restore permissions")
+	if err := os.WriteFile(pubFile, pubPayload, 0644); err != nil {
+		t.Fatalf("write pubFile: %v", err)
+	}
+	if err := os.Chmod(pubFile, 0644); err != nil {
+		t.Fatalf("chmod pubFile: %v", err)
+	}
+	runTestBackupCycle(t, database, baseRPC, key, srcDir, 64*1024, 1, true)
+
+	restoreDir := filepath.Join(tmp, "restored")
+	destPubPath := filepath.Join(restoreDir, "public_after_verify.txt")
+	// Pre-plant a terminal symlink at destPubPath pointing outside restoreDir to prove
+	// createPrivateRestoreFile removes it instead of following it outside restoreDir!
+	outsideVictim := filepath.Join(tmp, "outside_victim.txt")
+	if err := os.WriteFile(outsideVictim, []byte("DO_NOT_OVERWRITE"), 0600); err != nil {
+		t.Fatalf("write outsideVictim: %v", err)
+	}
+	if err := os.MkdirAll(restoreDir, 0755); err != nil {
+		t.Fatalf("mkdir restoreDir: %v", err)
+	}
+	if err := os.Symlink(outsideVictim, destPubPath); err != nil {
+		t.Fatalf("symlink destPubPath: %v", err)
+	}
+
+	watchRPC := &inspectMidStreamPermRPC{memBlobRPC: baseRPC, watchPath: destPubPath}
+	restorer := NewRestorer(database, watchRPC, key, restoreDir, false)
+	if err := restorer.RestoreFile(ctx, pubFile, 0, srcDir); err != nil {
+		t.Fatalf("RestoreFile: %v", err)
+	}
+
+	// 1. Outside symlink target was never touched.
+	victimBytes, _ := os.ReadFile(outsideVictim)
+	if string(victimBytes) != "DO_NOT_OVERWRITE" {
+		t.Fatalf("terminal symlink target outside restoreDir was overwritten: %q", string(victimBytes))
+	}
+	// 2. While streaming chunks, the file on disk was strictly 0600 (never world-readable).
+	if mid := os.FileMode(watchRPC.midReadPerm.Load()); mid != 0600 {
+		t.Fatalf("expected 0600 permissions while streaming restore, observed %04o", mid)
+	}
+	// 3. After verification passed, applyMetadata restored the recorded 0644 mode.
+	fi, err := os.Lstat(destPubPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0644 {
+		t.Fatalf("expected verified regular file with restored 0644 mode, got info=%v err=%v", fi, err)
+	}
+
+	// 4. Legacy row with mode=0 stays strictly 0600 after restore (not 0644).
+	if _, err := database.Exec("UPDATE file_versions SET mode = 0 WHERE file_id = (SELECT id FROM files WHERE filename = 'public_after_verify.txt')"); err != nil {
+		t.Fatalf("set mode=0: %v", err)
+	}
+	legacyOutDir := filepath.Join(tmp, "restored_legacy")
+	if err := NewRestorer(database, baseRPC, key, legacyOutDir, false).RestoreFile(ctx, pubFile, 0, srcDir); err != nil {
+		t.Fatalf("RestoreFile legacy mode=0: %v", err)
+	}
+	legacyFI, err := os.Stat(filepath.Join(legacyOutDir, "public_after_verify.txt"))
+	if err != nil || legacyFI.Mode().Perm() != 0600 {
+		t.Fatalf("expected legacy mode=0 restored file to stay 0600, got info=%v err=%v", legacyFI, err)
+	}
+
+	// 5. Zstandard decompression bomb exceeding MaxChunkBytes is rejected immediately
+	// without allocating unbounded RAM or leaving a partial output file behind.
+	const testCap = 256 * 1024 // 256 KiB cap
+	bombPlain := bytes.Repeat([]byte("Z"), 2*1024*1024) // 2 MiB -> compresses to ~200 bytes
+	zenc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	compressedBomb := zenc.EncodeAll(bombPlain, nil)
+	zenc.Close()
+
+	bombCipher, err := crypto.Encrypt(key, compressedBomb)
+	if err != nil {
+		t.Fatalf("encrypt bomb: %v", err)
+	}
+	bombHash := hex.EncodeToString(crypto.Hash(bombCipher))
+	baseRPC.mu.Lock()
+	baseRPC.blobs[bombHash] = bombCipher
+	baseRPC.mu.Unlock()
+
+	bombPlainHash := hex.EncodeToString(crypto.Hash(bombPlain))
+	if _, err := database.Exec(`INSERT INTO files (id, dir_id, filename, deleted) VALUES (99, 1, 'bomb.bin', 0)`); err != nil {
+		t.Fatalf("insert bomb file: %v", err)
+	}
+	if _, err := database.Exec(`INSERT INTO file_versions (id, file_id, backup_id, mtime, size, hash_plain, mode) VALUES (99, 99, 1, 1700000000, ?, ?, 384)`, len(bombPlain), bombPlainHash); err != nil {
+		t.Fatalf("insert bomb version: %v", err)
+	}
+	if _, err := database.Exec(`INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence, compressed) VALUES (99, ?, ?, 0, 1)`, bombHash, len(bombCipher)); err != nil {
+		t.Fatalf("insert bomb blob: %v", err)
+	}
+
+	bombOutDir := filepath.Join(tmp, "restored_bomb")
+	cappedRestorer := NewRestorer(database, baseRPC, key, bombOutDir, false)
+	cappedRestorer.SetMaxChunkBytes(testCap)
+	err = cappedRestorer.RestoreFile(ctx, filepath.Join(srcDir, "bomb.bin"), 0, srcDir)
+	if err == nil || !strings.Contains(err.Error(), "failed to decompress chunk 0") {
+		t.Fatalf("expected Zstd decompression cap rejection, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(bombOutDir, "bomb.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected partial bomb.bin removed after decompression cap rejection, statErr=%v", statErr)
 	}
 }

@@ -95,7 +95,7 @@ func InitNewServer(opts NewServerInitOptions) (*NewServerInitResult, error) {
 			return nil, fmt.Errorf("create config directory %q: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+	if err := writeServerFile0600(configPath, []byte(content)); err != nil {
 		return nil, fmt.Errorf("write %q: %w", configPath, err)
 	}
 
@@ -539,7 +539,7 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 			DHTProtocolPrefix: opts.DHTProtocolPrefix,
 			AdoptionEnabled:   true,
 		})
-		if err := os.WriteFile(configPath, []byte(fallback), 0600); err != nil {
+		if err := writeServerFile0600(configPath, []byte(fallback)); err != nil {
 			return nil, fmt.Errorf("write fallback server.yaml to %q: %w", configPath, err)
 		}
 	}
@@ -576,6 +576,22 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 	return res, nil
 }
 
+func writeServerFile0600(dst string, data []byte) error {
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func copyFileMode(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -585,6 +601,10 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {

@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"strings"
 
 	// Using the pure-Go SQLite driver (no CGO required)
 	_ "modernc.org/sqlite"
@@ -90,8 +92,40 @@ CREATE INDEX IF NOT EXISTS idx_file_versions_file_id ON file_versions(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_blobs_hash_encrypted ON file_blobs(hash_encrypted);
 `
 
-// InitClientDB opens the SQLite database, configures pragmas, and initializes the schema.
+func isOnDiskSQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") || strings.Contains(trimmed, "mode=memory") {
+		return false
+	}
+	return true
+}
+
+func ensurePrivateSQLiteFile(dbPath string) error {
+	if !isOnDiskSQLitePath(dbPath) {
+		return nil
+	}
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open database file %s: %w", dbPath, err)
+	}
+	chmodErr := f.Chmod(0600)
+	closeErr := f.Close()
+	if chmodErr != nil {
+		return fmt.Errorf("failed to set 0600 permissions on %s: %w", dbPath, chmodErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close database file %s: %w", dbPath, closeErr)
+	}
+	return nil
+}
+
+// InitClientDB opens the SQLite database, enforces 0600 owner-only file permissions,
+// configures pragmas, and initializes the schema.
 func InitClientDB(dbPath string) (*sql.DB, error) {
+	if err := ensurePrivateSQLiteFile(dbPath); err != nil {
+		return nil, err
+	}
+
 	// Add pragmas to DSN so they apply to ALL connection pool connections, not just the first one.
 	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
@@ -101,12 +135,20 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 
 	// Verify the connection is valid
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
 	// Execute the schema creation and pragma setup
 	if _, err := db.Exec(clientSchema); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
+	}
+
+	if isOnDiskSQLitePath(dbPath) {
+		_ = os.Chmod(dbPath, 0600)
+		_ = os.Chmod(dbPath+"-wal", 0600)
+		_ = os.Chmod(dbPath+"-shm", 0600)
 	}
 
 	// Migrations for existing databases

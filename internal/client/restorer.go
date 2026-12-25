@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -31,16 +32,25 @@ func writeZerosToHasher(w io.Writer, n int) {
 	}
 }
 
-const defaultRestoreWorkers = 4
+const (
+	defaultRestoreWorkers = 4
+
+	// DefaultMaxDecompressedChunkBytes caps per-chunk Zstandard decompression memory
+	// and output size (64 MiB — 16x the default 4 MiB block size, replacing the
+	// zstd library's 64 GiB default) to protect against decompression bombs from
+	// a compromised peer or shared-key group member.
+	DefaultMaxDecompressedChunkBytes uint64 = 64 << 20
+)
 
 // Restorer handles downloading and decrypting files from the backup server.
 type Restorer struct {
-	DB         *sql.DB
-	RPCClient  RPCClient
-	Key        []byte
-	OutputDir  string
-	Verbose    bool
-	NumWorkers int // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
+	DB            *sql.DB
+	RPCClient     RPCClient
+	Key           []byte
+	OutputDir     string
+	Verbose       bool
+	NumWorkers    int    // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
+	MaxChunkBytes uint64 // Per-chunk decompression cap (0 defaults to DefaultMaxDecompressedChunkBytes)
 
 	encOnce   sync.Once
 	encryptor *crypto.ChunkEncryptor
@@ -50,6 +60,19 @@ type Restorer struct {
 // SetWorkers configures the number of concurrent file workers used by Restore.
 func (r *Restorer) SetWorkers(n int) {
 	r.NumWorkers = n
+}
+
+// SetMaxChunkBytes overrides the per-chunk Zstandard decompression size and
+// window cap (defaults to DefaultMaxDecompressedChunkBytes = 64 MiB when 0).
+func (r *Restorer) SetMaxChunkBytes(maxBytes uint64) {
+	r.MaxChunkBytes = maxBytes
+}
+
+func (r *Restorer) effectiveMaxChunkBytes() uint64 {
+	if r.MaxChunkBytes > 0 {
+		return r.MaxChunkBytes
+	}
+	return DefaultMaxDecompressedChunkBytes
 }
 
 func (r *Restorer) effectiveWorkers() int {
@@ -85,22 +108,35 @@ func (r *Restorer) decryptChunk(ciphertext []byte, dst []byte) ([]byte, error) {
 }
 
 // restoreScratch holds per-worker reusable decryption/decompression buffers
-// and a single-threaded Zstandard decoder reused across chunks and files.
+// and a single-threaded, memory-capped Zstandard decoder reused across chunks and files.
 type restoreScratch struct {
 	decryptBuf    []byte
 	decompressBuf []byte
 	zstdDecoder   *zstd.Decoder
+	maxChunkBytes uint64
 }
 
-func (s *restoreScratch) ensureZstdDecoder() (*zstd.Decoder, error) {
-	if s.zstdDecoder != nil {
+func (s *restoreScratch) ensureZstdDecoder(maxChunkBytes uint64) (*zstd.Decoder, error) {
+	if maxChunkBytes == 0 {
+		maxChunkBytes = DefaultMaxDecompressedChunkBytes
+	}
+	if s.zstdDecoder != nil && s.maxChunkBytes == maxChunkBytes {
 		return s.zstdDecoder, nil
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if s.zstdDecoder != nil {
+		s.zstdDecoder.Close()
+		s.zstdDecoder = nil
+	}
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(maxChunkBytes),
+		zstd.WithDecoderMaxWindow(maxChunkBytes),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize zstd decoder: %w", err)
 	}
 	s.zstdDecoder = dec
+	s.maxChunkBytes = maxChunkBytes
 	return dec, nil
 }
 
@@ -428,7 +464,7 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 		r.pathMu.Unlock()
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
-	outFile, err := os.Create(outPath)
+	outFile, err := createPrivateRestoreFile(outPath)
 	r.pathMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
@@ -475,6 +511,9 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 			delete(chunkCache, chunkRef)
 		}
 		if entry.isZero {
+			if bytesRestored+int64(entry.size) > originalSize {
+				return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", relativePath, bytesRestored+int64(entry.size), originalSize)
+			}
 			if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
 				return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
 			}
@@ -482,6 +521,9 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 			bytesRestored += int64(entry.size)
 			endedWithHole = true
 			return nil
+		}
+		if bytesRestored+int64(len(entry.data)) > originalSize {
+			return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", relativePath, bytesRestored+int64(len(entry.data)), originalSize)
 		}
 		n, err := outFile.Write(entry.data)
 		if err != nil {
@@ -492,6 +534,8 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 		endedWithHole = false
 		return nil
 	}
+
+	maxChunkBytes := r.effectiveMaxChunkBytes()
 
 	decryptDecompressAndWrite := func(chunkIdx int, chunkRef FileChunkRef, ciphertext []byte) error {
 		remainingUses[chunkRef]--
@@ -507,7 +551,7 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 
 		var plaintext []byte
 		if chunkRef.Compressed {
-			dec, err := scratch.ensureZstdDecoder()
+			dec, err := scratch.ensureZstdDecoder(maxChunkBytes)
 			if err != nil {
 				return err
 			}
@@ -519,7 +563,14 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 				scratch.decompressBuf = plaintext[:0]
 			}
 		} else {
+			if uint64(len(decrypted)) > maxChunkBytes {
+				return fmt.Errorf("chunk %d (%s) size %d exceeds maximum allowed chunk size %d", chunkIdx, chunkRef.Hash, len(decrypted), maxChunkBytes)
+			}
 			plaintext = decrypted
+		}
+
+		if bytesRestored+int64(len(plaintext)) > originalSize {
+			return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", relativePath, bytesRestored+int64(len(plaintext)), originalSize)
 		}
 
 		_, _ = plainHasher.Write(plaintext)
@@ -740,16 +791,33 @@ func (r *Restorer) PrintHistory(ctx context.Context, relativePath string) error 
 	return nil
 }
 
+// createPrivateRestoreFile creates or truncates outPath with strict 0600
+// owner-only permissions (and without following an existing terminal symlink)
+// so sensitive files are never world-readable while being restored and verified.
+func createPrivateRestoreFile(outPath string) (*os.File, error) {
+	if fi, err := os.Lstat(outPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(outPath)
+	}
+	f, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func (r *Restorer) writeEmptyFile(outPath string) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
 		return err
 	}
-	f, err := os.Create(outPath)
+	f, err := createPrivateRestoreFile(outPath)
 	if err != nil {
 		return err
 	}
-	f.Close()
-	return nil
+	return f.Close()
 }
 
 // applyMetadata restores the original file permissions, ownership, and modification time.
