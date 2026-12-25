@@ -88,19 +88,45 @@ func (e *Engine) runRepairCycle(ctx context.Context) {
 		)
 	`, ContractStatusExpired)
 
-	// 2. Identify shards that need repair.
-	// A shard needs repair if it has fewer than (DataShards + ParityShards) healthy uploaded pieces.
+	if e.StandaloneMode {
+		return
+	}
+
+	// 2a. For mirrored rescue shards (s.mirrored = 1), re-sync to any eligible peers
+	// missing piece 0 via syncMirroredShards rather than comparing against N+K RS pieces.
+	var unsyncedMirrored int
+	_ = e.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM shards s
+		JOIN peers p ON p.status NOT IN ('blocked', 'rejected')
+		LEFT JOIN outbound_pieces op ON op.shard_id = s.id AND op.piece_index = 0 AND op.peer_id = p.id AND op.status IN ('uploaded', 'pending')
+		WHERE s.status = 'sealed' AND s.mirrored = 1 AND op.shard_id IS NULL
+	`).Scan(&unsyncedMirrored)
+	if unsyncedMirrored > 0 {
+		e.syncMirroredShards(ctx)
+	}
+
+	// 2b. Identify standard RS shards (s.mirrored = 0) that have fewer than
+	// (DataShards + ParityShards) distinct healthy uploaded pieces.
 	targetRedundancy := e.DataShards + e.ParityShards
 
-	// We only repair 'sealed' shards. 'open' shards are still being filled.
+	// We only repair 'sealed' standard RS shards. 'open' shards are still being filled.
 	rows, err := e.DB.QueryContext(ctx, `
-		SELECT s.id, s.mirrored, COUNT(op.shard_id) as healthy_pieces
+		SELECT s.id, s.mirrored, COUNT(DISTINCT op.piece_index) as healthy_pieces
 		FROM shards s
-		LEFT JOIN outbound_pieces op ON s.id = op.shard_id AND op.status = 'uploaded'
-		WHERE s.status = 'sealed'
+		LEFT JOIN (
+			SELECT op2.shard_id, op2.piece_index
+			FROM outbound_pieces op2
+			JOIN peers p2 ON p2.id = op2.peer_id
+			LEFT JOIN peer_contracts pc2 ON pc2.peer_id = op2.peer_id
+			WHERE op2.status = 'uploaded'
+			  AND p2.status NOT IN ('blocked', 'rejected')
+			  AND COALESCE(pc2.status, '') NOT IN (?, ?)
+		) op ON s.id = op.shard_id
+		WHERE s.status = 'sealed' AND s.mirrored = 0
 		GROUP BY s.id
 		HAVING healthy_pieces < ?
-	`, targetRedundancy)
+	`, ContractStatusNonRenewing, ContractStatusExpired, targetRedundancy)
 	if err != nil {
 		log.Printf("RepairWorker: failed to query unhealthy shards: %v", err)
 		return

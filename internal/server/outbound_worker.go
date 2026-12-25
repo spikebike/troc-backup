@@ -1021,7 +1021,16 @@ func (e *Engine) checkShardCompletion(ctx context.Context, shardID int64) {
 	}
 
 	var count int
-	err := e.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbound_pieces WHERE shard_id = ? AND status = 'uploaded'", shardID).Scan(&count)
+	err := e.DB.QueryRowContext(ctx, `
+		SELECT COUNT(DISTINCT op.piece_index)
+		FROM outbound_pieces op
+		JOIN peers p ON p.id = op.peer_id
+		LEFT JOIN peer_contracts pc ON pc.peer_id = op.peer_id
+		WHERE op.shard_id = ?
+		  AND op.status = 'uploaded'
+		  AND p.status NOT IN ('blocked', 'rejected')
+		  AND COALESCE(pc.status, '') NOT IN (?, ?)
+	`, shardID, ContractStatusNonRenewing, ContractStatusExpired).Scan(&count)
 	if err != nil {
 		log.Printf("OutboundWorker: check completion failed: %v", err)
 		return

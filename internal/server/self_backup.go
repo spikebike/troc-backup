@@ -14,6 +14,11 @@ import (
 	"p2p-backup/internal/crypto"
 )
 
+// DefaultRetainedSelfBackups is the number of most recent server self-backup
+// mirrored rescue shards retained locally and on swarm peers; older superseded
+// snapshots are automatically released and garbage-collected after each backup.
+const DefaultRetainedSelfBackups = 2
+
 // PeerDiscoveryInfo stores endpoint information for a peer during recovery.
 type PeerDiscoveryInfo struct {
 	PublicKey string   `json:"pubkey"`
@@ -211,9 +216,82 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 	}
 
 	e.wg.Add(1)
-	go e.encodeShard(shardID)
+	e.encodeShard(shardID)
 
 	if e.Verbose {
 		log.Printf("SelfBackupWorker: Server database backup completed in dedicated shard %d. Hash: %s", shardID, blobHashHex)
+	}
+
+	e.pruneSupersededSelfBackups(ctx, DefaultRetainedSelfBackups)
+}
+
+// pruneSupersededSelfBackups retains the newest keepCount self-backup mirrored
+// shards (owned exclusively by OwnerIDSystemSelfBackup) and releases any older
+// snapshots locally and across all swarm peers via deleteWastedShard.
+func (e *Engine) pruneSupersededSelfBackups(ctx context.Context, keepCount int) {
+	if e.DB == nil || keepCount <= 0 {
+		return
+	}
+
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT s.id
+		FROM shards s
+		WHERE s.mirrored = 1
+		  AND s.status = 'sealed'
+		  AND EXISTS (
+			SELECT 1 FROM blob_locations bl
+			JOIN blob_owners bo ON bo.blob_hash = bl.blob_hash
+			WHERE bl.shard_id = s.id AND bo.client_id = ?
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM blob_locations bl
+			JOIN blob_owners bo ON bo.blob_hash = bl.blob_hash
+			WHERE bl.shard_id = s.id AND bo.client_id != ?
+		  )
+		ORDER BY s.id DESC
+	`, OwnerIDSystemSelfBackup, OwnerIDSystemSelfBackup)
+	if err != nil {
+		return
+	}
+	var shardIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			shardIDs = append(shardIDs, id)
+		}
+	}
+	rows.Close()
+
+	if len(shardIDs) <= keepCount {
+		return
+	}
+
+	for _, oldShardID := range shardIDs[keepCount:] {
+		if ctx.Err() != nil {
+			return
+		}
+		// Mark the superseded self-backup blob & ownership row deleted so deleteWastedShard
+		// purges the unreferenced blobs/blob_owners metadata in the same transaction.
+		_, _ = e.DB.ExecContext(ctx, `
+			UPDATE blob_owners
+			SET deleted_at = CURRENT_TIMESTAMP
+			WHERE client_id = ?
+			  AND blob_hash IN (SELECT blob_hash FROM blob_locations WHERE shard_id = ?)
+		`, OwnerIDSystemSelfBackup, oldShardID)
+		_, _ = e.DB.ExecContext(ctx, `
+			UPDATE blobs
+			SET ref_count = 0, deleted_at = CURRENT_TIMESTAMP
+			WHERE special = 1
+			  AND hash IN (SELECT blob_hash FROM blob_locations WHERE shard_id = ?)
+			  AND NOT EXISTS (
+				SELECT 1 FROM blob_owners bo WHERE bo.blob_hash = blobs.hash AND bo.deleted_at IS NULL
+			  )
+		`, oldShardID)
+
+		if err := e.deleteWastedShard(ctx, oldShardID); err != nil {
+			log.Printf("SelfBackupWorker: failed to prune superseded self-backup shard %d: %v", oldShardID, err)
+		} else if e.Verbose {
+			log.Printf("SelfBackupWorker: Pruned superseded self-backup shard %d (retaining newest %d)", oldShardID, keepCount)
+		}
 	}
 }
