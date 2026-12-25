@@ -908,12 +908,24 @@ func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, item
 // hosts for peerPubKey (including read-only Size==0 existence audits via AuditPeerPieces).
 func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
 	var totalSize int64
+	allSpecial := true
 	for _, b := range items {
+		if b.Size < 0 || uint64(b.Size) > rpc.MaxStreamItemSize {
+			return rpc.UploadPlan{}, fmt.Errorf("invalid piece size %d", b.Size)
+		}
+		if b.Size > 0 && !b.IsSpecial {
+			allSpecial = false
+		}
 		totalSize += b.Size
 	}
 
-	if peerPubKey != "" {
-		if err := e.checkPeerQuota(ctx, peerPubKey, totalSize); err != nil {
+	if peerPubKey != "" && peerPubKey != "insecure-local-client" {
+		if err := e.checkPeerQuotaWithSpecial(ctx, peerPubKey, totalSize, allSpecial); err != nil {
+			return rpc.UploadPlan{}, err
+		}
+	}
+	if totalSize > 0 {
+		if err := e.CheckGlobalStorageLimit(ctx, totalSize); err != nil {
 			return rpc.UploadPlan{}, err
 		}
 	}
@@ -995,22 +1007,103 @@ func (e *Engine) isClient(ctx context.Context, pubKey string) (bool, error) {
 	return exists, err
 }
 
-func (e *Engine) checkPeerQuota(ctx context.Context, pubKeyHex string, incomingSize int64) error {
+func (e *Engine) checkPeerQuotaWithSpecial(ctx context.Context, pubKeyHex string, incomingSize int64, allSpecial bool) error {
+	if pubKeyHex == "insecure-local-client" {
+		return nil
+	}
+	if pubKeyHex == "" {
+		return fmt.Errorf("unauthenticated peer rejected")
+	}
+
 	var peerID int64
-	var status string
-	var currentSize int64
-	err := e.DB.QueryRowContext(ctx, "SELECT id, status, current_storage_size FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID, &status, &currentSize)
+	var status, source string
+	var isManual, trustTier int
+	var currentSize, maxStorageGB int64
+	err := e.DB.QueryRowContext(ctx,
+		"SELECT id, status, is_manual, source, trust_tier, current_storage_size, max_storage_size FROM peers WHERE public_key = ?",
+		pubKeyHex,
+	).Scan(&peerID, &status, &isManual, &source, &trustTier, &currentSize, &maxStorageGB)
 	if err != nil {
 		return fmt.Errorf("unregistered peer rejected: %w", err)
 	}
 
-	if status == "untrusted" {
+	shortPK := pubKeyHex[:min(16, len(pubKeyHex))]
+	if status == "blocked" || status == "rejected" {
+		return fmt.Errorf("peer %s is %s", shortPK, status)
+	}
+	if incomingSize < 0 {
+		return fmt.Errorf("invalid negative upload size %d", incomingSize)
+	}
+	// Read-only existence audits (Size == 0 in AuditPeerPieces) are allowed for any non-blocked/non-rejected peer.
+	if incomingSize == 0 {
+		return nil
+	}
+	if trustTier < 0 {
+		return fmt.Errorf("peer %s is quarantined due to cryptographic challenge failures", shortPK)
+	}
+
+	pieceSize := e.PieceSize()
+
+	// Unvetted peers ('discovered', 'untrusted', or any unknown non-trusted status)
+	// are strictly bounded by the reciprocity + BasePieceBuffer cap (and admin max_storage_size if set).
+	if status != "trusted" {
 		myPiecesOnPeer := e.CountUploadedPiecesForPeer(ctx, peerID)
-		pieceSize := e.ShardSize / int64(e.DataShards)
-		limitBytes := (int64(myPiecesOnPeer) + int64(e.BasePieceBuffer)) * pieceSize
-		if currentSize+incomingSize > limitBytes {
-			return fmt.Errorf("peer upload quota exceeded: %d bytes over limit", (currentSize+incomingSize)-limitBytes)
+		baseBuf := e.BasePieceBuffer
+		if baseBuf <= 0 {
+			baseBuf = 4
 		}
+		limitBytes := (int64(myPiecesOnPeer) + int64(baseBuf)) * pieceSize
+		if maxStorageGB > 0 {
+			capBytes := maxStorageGB * 1024 * 1024 * 1024
+			if capBytes < limitBytes {
+				limitBytes = capBytes
+			}
+		}
+		if currentSize+incomingSize > limitBytes {
+			return fmt.Errorf("peer upload quota exceeded (%s): %d bytes over limit", status, (currentSize+incomingSize)-limitBytes)
+		}
+		return nil
+	}
+
+	// Trusted peers: enforce bilateral contract state/quota, graduated DHT trust ramp, and admin max_storage_size (in GiB).
+	contract, _ := e.GetPeerContract(ctx, peerID)
+	if allSpecial {
+		if contract != nil && contract.Status == ContractStatusExpired {
+			return fmt.Errorf("peer contract is expired: upload rejected")
+		}
+		if maxStorageGB > 0 {
+			capBytes := maxStorageGB * 1024 * 1024 * 1024
+			if currentSize+incomingSize > capBytes {
+				return fmt.Errorf("peer upload quota exceeded: %d bytes over limit", (currentSize+incomingSize)-capBytes)
+			}
+		}
+		return nil
+	}
+
+	if contract != nil && (contract.Status == ContractStatusExpired || contract.Status == ContractStatusNonRenewing) {
+		return fmt.Errorf("peer contract is %s: new piece uploads rejected", contract.Status)
+	}
+
+	effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, isManual == 1, source, trustTier, maxStorageGB, pieceSize)
+	if effectiveQuota < 0 {
+		return fmt.Errorf("peer %s is quarantined", shortPK)
+	}
+	if contract != nil && contract.Status == ContractStatusActive && contract.QuotaBytes > 0 {
+		if contract.Renewals > 0 {
+			effectiveQuota = contract.QuotaBytes
+			if maxStorageGB > 0 {
+				capBytes := maxStorageGB * 1024 * 1024 * 1024
+				if capBytes < effectiveQuota {
+					effectiveQuota = capBytes
+				}
+			}
+		} else if effectiveQuota == 0 || contract.QuotaBytes < effectiveQuota {
+			effectiveQuota = contract.QuotaBytes
+		}
+	}
+
+	if effectiveQuota > 0 && currentSize+incomingSize > effectiveQuota {
+		return fmt.Errorf("peer upload quota exceeded: %d bytes over limit", (currentSize+incomingSize)-effectiveQuota)
 	}
 	return nil
 }
@@ -1872,6 +1965,81 @@ func (e *Engine) RepackBlob(ctx context.Context, oldShardID int64, hash string, 
 	return nil
 }
 
+// authorizeHostedShardPull verifies that callerPubKeyHex is a registered,
+// non-blocked peer that actively owns hashHex in hosted_shards.
+func (e *Engine) authorizeHostedShardPull(ctx context.Context, callerPubKeyHex, hashHex string) error {
+	if callerPubKeyHex == "insecure-local-client" {
+		return nil
+	}
+	if callerPubKeyHex == "" {
+		return fmt.Errorf("unauthenticated peer pull rejected")
+	}
+
+	var peerID int64
+	var status string
+	err := e.DB.QueryRowContext(ctx, "SELECT id, status FROM peers WHERE public_key = ?", callerPubKeyHex).Scan(&peerID, &status)
+	if err != nil {
+		return fmt.Errorf("unregistered peer pull rejected: %w", err)
+	}
+	shortPK := callerPubKeyHex[:min(16, len(callerPubKeyHex))]
+	if status == "blocked" {
+		return fmt.Errorf("peer %s is blocked", shortPK)
+	}
+
+	var owns bool
+	err = e.DB.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)",
+		hashHex, peerID,
+	).Scan(&owns)
+	if err != nil || !owns {
+		return fmt.Errorf("peer %s is not authorized to pull shard %s", shortPK, hashHex[:min(12, len(hashHex))])
+	}
+	return nil
+}
+
+// GetHostedItemsForPeer retrieves only the hosted peer shards owned by callerPubKeyHex
+// in hosted_shards (reporting unowned shards as missing and rejecting unregistered/blocked peers).
+func (e *Engine) GetHostedItemsForPeer(ctx context.Context, callerPubKeyHex string, hashes []string) ([]rpc.ItemData, []string, error) {
+	if callerPubKeyHex == "insecure-local-client" {
+		return e.GetHostedItems(ctx, hashes)
+	}
+	if callerPubKeyHex == "" {
+		return nil, nil, fmt.Errorf("unauthenticated peer download rejected")
+	}
+
+	var peerID int64
+	var status string
+	err := e.DB.QueryRowContext(ctx, "SELECT id, status FROM peers WHERE public_key = ?", callerPubKeyHex).Scan(&peerID, &status)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unregistered peer download rejected: %w", err)
+	}
+	if status == "blocked" {
+		return nil, nil, fmt.Errorf("peer %s is blocked", callerPubKeyHex[:min(16, len(callerPubKeyHex))])
+	}
+
+	var allowed []string
+	var denied []string
+	for _, h := range hashes {
+		var owns bool
+		_ = e.DB.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)",
+			h, peerID,
+		).Scan(&owns)
+		if owns {
+			allowed = append(allowed, h)
+		} else {
+			denied = append(denied, h)
+		}
+	}
+
+	found, missing, err := e.GetHostedItems(ctx, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	missing = append(missing, denied...)
+	return found, missing, nil
+}
+
 // GetHostedItems retrieves peer shards hosted by this server. Returns found items, missing hashes, and error.
 func (e *Engine) GetHostedItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {
 	var found []rpc.ItemData
@@ -2467,7 +2635,20 @@ func (e *Engine) ListClientSpecialItems(ctx context.Context, clientPubKey string
 
 // ListPeerSpecialItems returns metadata for mirrored special recovery shards hosted on behalf of peerPubKey.
 func (e *Engine) ListPeerSpecialItems(ctx context.Context, peerPubKey string) ([]rpc.Metadata, error) {
-	rows, err := e.DB.QueryContext(ctx, "SELECT hash, size, piece_index, parent_shard_hash, sequence, total_pieces FROM hosted_shards WHERE peer_id = (SELECT id FROM peers WHERE public_key = ?) AND is_special = 1", peerPubKey)
+	if peerPubKey != "" && peerPubKey != "insecure-local-client" {
+		var status string
+		err := e.DB.QueryRowContext(ctx, "SELECT status FROM peers WHERE public_key = ?", peerPubKey).Scan(&status)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify peer status: %w", err)
+		}
+		if status == "blocked" {
+			return nil, fmt.Errorf("peer %s is blocked", peerPubKey[:min(16, len(peerPubKey))])
+		}
+	}
+	rows, err := e.DB.QueryContext(ctx, "SELECT hash, size, piece_index, parent_shard_hash, sequence, total_pieces FROM hosted_shards WHERE peer_id = (SELECT id FROM peers WHERE public_key = ? AND status != 'blocked') AND is_special = 1", peerPubKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query special pieces: %w", err)
 	}
@@ -2859,17 +3040,23 @@ func (e *Engine) PreparePeerUpload(ctx context.Context, pubKeyHex string, items 
 	}
 
 	var totalSize int64
+	allSpecial := len(items) > 0
 	for _, m := range items {
-		if m.Size < 0 || uint64(m.Size) > rpc.MaxStreamItemSize {
+		if m.Size <= 0 || uint64(m.Size) > rpc.MaxStreamItemSize {
 			return fmt.Errorf("invalid piece size %d", m.Size)
+		}
+		if !m.IsSpecial {
+			allSpecial = false
 		}
 		totalSize += m.Size
 	}
-	if err := e.checkPeerQuota(ctx, pubKeyHex, totalSize); err != nil {
+	if err := e.checkPeerQuotaWithSpecial(ctx, pubKeyHex, totalSize, allSpecial); err != nil {
 		return err
 	}
-	if err := e.CheckGlobalStorageLimit(ctx, totalSize); err != nil {
-		return err
+	if totalSize > 0 {
+		if err := e.CheckGlobalStorageLimit(ctx, totalSize); err != nil {
+			return err
+		}
 	}
 
 	for _, m := range items {
@@ -2889,33 +3076,34 @@ func (e *Engine) PreparePeerUpload(ctx context.Context, pubKeyHex string, items 
 
 // UploadPeerItems receives the actual peer shard data and saves it to disk (peer-to-peer data path).
 func (e *Engine) UploadPeerItems(ctx context.Context, pubKeyHex string, items []rpc.ItemData) error {
-	if pubKeyHex != "" {
-		// Re-verify quota
-		var status string
-		var currentSize, maxStorageBytes int64
-		var peerID int64
-		err := e.DB.QueryRowContext(ctx, "SELECT id, status, current_storage_size, max_storage_size FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID, &status, &currentSize, &maxStorageBytes)
-		if err == nil {
-			var incomingSize int64
-			for _, item := range items {
-				incomingSize += int64(len(item.Data))
-			}
+	if pubKeyHex == "" {
+		return fmt.Errorf("unauthenticated peer upload rejected")
+	}
 
-			limitBytes := maxStorageBytes
-			if status == "untrusted" {
-				myPiecesOnPeer := e.CountUploadedPiecesForPeer(ctx, peerID)
-				pieceSize := e.ShardSize / int64(e.DataShards)
-				limitBytes = (int64(myPiecesOnPeer) + int64(e.BasePieceBuffer)) * pieceSize
-			}
+	var incomingSize int64
+	allSpecial := len(items) > 0
+	for _, item := range items {
+		dataLen := int64(len(item.Data))
+		if dataLen < 0 || uint64(dataLen) > rpc.MaxStreamItemSize {
+			return fmt.Errorf("invalid piece size %d", dataLen)
+		}
+		if item.Meta.Size > 0 && item.Meta.Size != dataLen {
+			return fmt.Errorf("piece metadata size mismatch for %s: declared %d, got %d", item.Meta.Hash, item.Meta.Size, dataLen)
+		}
+		if dataLen > 0 && !item.Meta.IsSpecial {
+			allSpecial = false
+		}
+		incomingSize += dataLen
+	}
 
-			if limitBytes > 0 && currentSize+incomingSize > limitBytes {
-				return fmt.Errorf("peer upload quota exceeded")
-			}
-
-			// Global server limit check
-			if err := e.CheckGlobalStorageLimit(ctx, incomingSize); err != nil {
-				return err
-			}
+	if pubKeyHex != "insecure-local-client" {
+		if err := e.checkPeerQuotaWithSpecial(ctx, pubKeyHex, incomingSize, allSpecial); err != nil {
+			return err
+		}
+	}
+	if incomingSize > 0 {
+		if err := e.CheckGlobalStorageLimit(ctx, incomingSize); err != nil {
+			return err
 		}
 	}
 
@@ -3089,7 +3277,13 @@ func (e *Engine) ChallengePiece(ctx context.Context, pubKeyHex string, checksum 
 	hashStr := hex.EncodeToString(checksum)
 
 	var peerID int64
-	_ = e.DB.QueryRowContext(ctx, "SELECT id FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID)
+	var peerStatus string
+	if err := e.DB.QueryRowContext(ctx, "SELECT id, status FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID, &peerStatus); err != nil {
+		return nil, fmt.Errorf("unregistered peer challenge rejected: %w", err)
+	}
+	if peerStatus == "blocked" {
+		return nil, fmt.Errorf("peer %s is blocked", pubKeyHex[:min(16, len(pubKeyHex))])
+	}
 
 	var fileSize int64
 	err := e.DB.QueryRowContext(ctx, "SELECT size FROM hosted_shards WHERE hash = ? AND peer_id = ?", hashStr, peerID).Scan(&fileSize)

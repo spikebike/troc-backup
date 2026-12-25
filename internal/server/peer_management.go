@@ -568,6 +568,11 @@ func (e *Engine) AnnouncePeer(ctx context.Context, pubKeyHex, listenAddress, con
 		return 0, nil
 	}
 
+	var existingStatus string
+	if err := e.DB.QueryRowContext(ctx, "SELECT status FROM peers WHERE public_key = ?", pubKeyHex).Scan(&existingStatus); err == nil && existingStatus == "blocked" {
+		return 0, fmt.Errorf("peer is blocked")
+	}
+
 	status := "discovered"
 	isManual := 0
 	if source == "manual" {

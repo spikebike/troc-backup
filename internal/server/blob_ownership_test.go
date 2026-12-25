@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"io"
+	"net"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	capnp "capnproto.org/go/capnp/v3"
@@ -505,5 +508,315 @@ func TestBugACapnpDownloadIsolationAndClientPeerRoleSeparation(t *testing.T) {
 	_ = reopenedDB.QueryRow(`SELECT COUNT(*) FROM clients WHERE public_key = ?`, peerBPK).Scan(&peerInClients)
 	if peerInClients != 0 {
 		t.Fatalf("expected InitDB migration to purge legacy polluted 'pending' peer row from clients, still got %d", peerInClients)
+	}
+}
+
+func TestBugBPeerUploadQuotasStatusChecksAndHostedShardIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := InitDB(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	const pieceSize = 1024
+	eng := NewEngine(EngineConfig{
+		DB:                   db,
+		BlobStoreDir:         filepath.Join(dir, "blobs"),
+		SpoolDir:             filepath.Join(dir, "spool"),
+		QueueDir:             filepath.Join(dir, "queue"),
+		DataShards:           2,
+		ParityShards:         1,
+		ShardSize:            2 * pieceSize, // PieceSize() == 1024 bytes
+		BasePieceBuffer:      2,             // Unvetted peer buffer = 2 * 1024 = 2048 bytes
+		MaxConcurrentStreams: 4,
+	})
+	defer eng.Wait()
+
+	runStreamBatch := func(callerPK string, items []rpc.StreamItem, expectPullResponse bool) ([][]byte, byte) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer serverConn.Close()
+			recv := rpc.NewStreamReceiver(serverConn)
+			hdr, hdrErr := recv.ReadBatchHeader()
+			if hdrErr != nil {
+				return
+			}
+			eng.handleUnifiedBatch(ctx, "", callerPK, serverConn, recv, hdr)
+		}()
+
+		sender := rpc.NewStreamSender(clientConn)
+		if sendErr := sender.SendBatch(ctx, items); sendErr != nil {
+			_ = clientConn.Close()
+			<-done
+			t.Fatalf("SendBatch: %v", sendErr)
+		}
+
+		var pulled [][]byte
+		if expectPullResponse {
+			respRecv := rpc.NewStreamReceiver(clientConn)
+			// Note: on auth/error, server skips response batch and writes 1-byte non-zero status directly!
+			var peek [1]byte
+			if _, rErr := io.ReadFull(clientConn, peek[:]); rErr != nil {
+				_ = clientConn.Close()
+				<-done
+				t.Fatalf("read status/header first byte: %v", rErr)
+			}
+			if peek[0] != 0 && peek[0] <= 3 {
+				// Direct 1-byte error status without pull batch header (magic starts with 'T' = 0x54).
+				_ = clientConn.Close()
+				<-done
+				return nil, peek[0]
+			}
+			chained := io.MultiReader(bytes.NewReader(peek[:]), clientConn)
+			respRecv = rpc.NewStreamReceiver(chained)
+			if rErr := respRecv.ReceiveBatch(ctx, func(h rpc.StreamItemHeader, r io.Reader) error {
+				b, readErr := io.ReadAll(r)
+				if readErr != nil {
+					return readErr
+				}
+				pulled = append(pulled, b)
+				return nil
+			}); rErr != nil {
+				_ = clientConn.Close()
+				<-done
+				t.Fatalf("ReceiveBatch pull response: %v", rErr)
+			}
+		}
+
+		var status [1]byte
+		if _, rErr := io.ReadFull(clientConn, status[:]); rErr != nil {
+			_ = clientConn.Close()
+			<-done
+			t.Fatalf("read status byte: %v", rErr)
+		}
+		_ = clientConn.Close()
+		<-done
+		return pulled, status[0]
+	}
+
+	makePiece := func(fill byte) ([]byte, [32]byte, string) {
+		data := bytes.Repeat([]byte{fill}, pieceSize)
+		var h [32]byte
+		copy(h[:], crypto.Hash(data))
+		return data, h, hex.EncodeToString(h[:])
+	}
+
+	// 1. Discovered DHT peer is allowed within BasePieceBuffer (2 pieces) for adoption/rescue,
+	//    but strictly capped beyond (myPiecesOnPeer + BasePieceBuffer) * PieceSize!
+	peerAPK := strings.Repeat("a1", 48)
+	if _, err := eng.AnnouncePeer(ctx, peerAPK, "/ip4/198.51.100.10/tcp/8080", "", "dht"); err != nil {
+		t.Fatalf("AnnouncePeer A: %v", err)
+	}
+	var statusA string
+	_ = db.QueryRowContext(ctx, "SELECT status FROM peers WHERE public_key = ?", peerAPK).Scan(&statusA)
+	if statusA != "discovered" {
+		t.Fatalf("expected DHT announced peer status='discovered', got %q", statusA)
+	}
+
+	// Zero or negative piece sizes must be rejected so callers cannot bypass quota accounting.
+	_, _, zeroHex := makePiece(0x01)
+	if err := eng.PreparePeerUpload(ctx, peerAPK, []rpc.Metadata{{Hash: zeroHex, Size: 0, Type: 1}}); err == nil {
+		t.Fatalf("expected PreparePeerUpload with Size=0 to be rejected")
+	}
+	if _, err := eng.OfferPeerItems(ctx, peerAPK, []rpc.Metadata{
+		{Hash: zeroHex, Size: 2 * pieceSize, Type: 1},
+		{Hash: zeroHex, Size: -2 * pieceSize, Type: 1},
+	}); err == nil {
+		t.Fatalf("expected OfferPeerItems with negative piece size to be rejected")
+	}
+
+	p1Data, p1Arr, p1Hex := makePiece(0x11)
+	p2Data, p2Arr, p2Hex := makePiece(0x22)
+	p3Data, p3Arr, p3Hex := makePiece(0x33)
+
+	// Pre-reserve both [p1, p2] AND [p3] before pushing any bytes to also test TOCTOU quota check in finalizePeerShard!
+	if err := eng.PreparePeerUpload(ctx, peerAPK, []rpc.Metadata{
+		{Hash: p1Hex, Size: pieceSize, Type: 1},
+		{Hash: p2Hex, Size: pieceSize, Type: 1},
+	}); err != nil {
+		t.Fatalf("PreparePeerUpload within discovered buffer failed: %v", err)
+	}
+	if err := eng.PreparePeerUpload(ctx, peerAPK, []rpc.Metadata{
+		{Hash: p3Hex, Size: pieceSize, Type: 1},
+	}); err != nil {
+		t.Fatalf("concurrent PreparePeerUpload before push should succeed, then fail at finalizePeerShard: %v", err)
+	}
+
+	// Push p1 + p2 -> fills the 2-piece (2048-byte) discovered peer buffer.
+	_, st := runStreamBatch(peerAPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePush, Flags: rpc.FlagTypePeerShard, Size: pieceSize, Hash: p1Arr}, Data: bytes.NewReader(p1Data)},
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePush, Flags: rpc.FlagTypePeerShard, Size: pieceSize, Hash: p2Arr}, Data: bytes.NewReader(p2Data)},
+	}, false)
+	if st != 0 {
+		t.Fatalf("expected discovered peer push within BasePieceBuffer to succeed (status 0), got %d", st)
+	}
+
+	// Pushing p3 (even though PreparePeerUpload ran earlier!) MUST be rejected at finalizePeerShard with status=3!
+	_, st = runStreamBatch(peerAPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePush, Flags: rpc.FlagTypePeerShard, Size: pieceSize, Hash: p3Arr}, Data: bytes.NewReader(p3Data)},
+	}, false)
+	if st != 3 {
+		t.Fatalf("expected over-quota discovered peer push to fail with status=3, got %d", st)
+	}
+
+	// Subsequent PreparePeerUpload, OfferPeerItems, and UploadPeerItems for p3 must all fail quota check!
+	if err := eng.PreparePeerUpload(ctx, peerAPK, []rpc.Metadata{{Hash: p3Hex, Size: pieceSize, Type: 1}}); err == nil {
+		t.Fatalf("expected PreparePeerUpload over discovered peer buffer to be rejected")
+	}
+	if _, err := eng.OfferPeerItems(ctx, peerAPK, []rpc.Metadata{{Hash: p3Hex, Size: pieceSize, Type: 1}}); err == nil {
+		t.Fatalf("expected OfferPeerItems over discovered peer buffer to be rejected")
+	}
+	if err := eng.UploadPeerItems(ctx, peerAPK, []rpc.ItemData{{Meta: rpc.Metadata{Hash: p3Hex, Size: pieceSize, Type: 1}, Data: p3Data}}); err == nil {
+		t.Fatalf("expected UploadPeerItems over discovered peer buffer to be rejected")
+	}
+	// Read-only Size==0 existence audit MUST still work even when Peer A is at 100% of its upload buffer!
+	auditPlan, err := eng.OfferPeerItems(ctx, peerAPK, []rpc.Metadata{{Hash: p1Hex, Size: 0, Type: 1}, {Hash: p3Hex, Size: 0, Type: 1}})
+	if err != nil {
+		t.Fatalf("read-only OfferPeerItems audit failed at full quota: %v", err)
+	}
+	if len(auditPlan.NeededIndices) != 1 || auditPlan.NeededIndices[0] != 1 {
+		t.Fatalf("unexpected audit NeededIndices: %v (want [1])", auditPlan.NeededIndices)
+	}
+
+	// 2. Cross-peer hosted shard pull isolation: Peer B and unregistered callers CANNOT pull Peer A's hosted shards!
+	peerBPK := strings.Repeat("b2", 48)
+	if _, err := db.ExecContext(ctx, "INSERT INTO peers (public_key, ip_address, status, source, is_manual) VALUES (?, '/ip4/198.51.100.20/tcp/8080', 'trusted', 'manual', 1)", peerBPK); err != nil {
+		t.Fatalf("insert peer B: %v", err)
+	}
+
+	// 2a. Peer B tries to pull Peer A's p1 over /tbr/stream/2.0.0 -> rejected with status=3!
+	pulledB, st := runStreamBatch(peerBPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePull, Flags: rpc.FlagTypePeerShard, Hash: p1Arr}, Data: bytes.NewReader(nil)},
+	}, true)
+	if st != 3 || len(pulledB) != 0 {
+		t.Fatalf("expected Peer B stream pull of Peer A's shard to fail with status=3 and 0 items, got status=%d items=%d", st, len(pulledB))
+	}
+
+	// 2b. Unregistered stranger tries to pull Peer A's p1 over /tbr/stream/2.0.0 -> rejected with status=3!
+	strangerPK := strings.Repeat("f9", 48)
+	pulledStranger, st := runStreamBatch(strangerPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePull, Flags: rpc.FlagTypePeerShard, Hash: p1Arr}, Data: bytes.NewReader(nil)},
+	}, true)
+	if st != 3 || len(pulledStranger) != 0 {
+		t.Fatalf("expected unregistered stream pull to fail with status=3, got status=%d items=%d", st, len(pulledStranger))
+	}
+
+	// 2c. Peer B tries Cap'n Proto PeerNode.DownloadItems for Peer A's p1 -> returns 0 items and p1 in missing!
+	peerBStub := rpc.PeerNode(capnp.NewClient(NewRPCHandler(eng, peerBPK).NewServer()))
+	defer peerBStub.Release()
+	dlBFut, dlBRel := peerBStub.DownloadItems(ctx, func(p rpc.PeerNode_downloadItems_Params) error {
+		cl, _ := p.NewChecksums(1)
+		_ = cl.Set(0, p1Arr[:])
+		return nil
+	})
+	dlBRes, err := dlBFut.Struct()
+	if err != nil {
+		dlBRel()
+		t.Fatalf("Peer B PeerNode.DownloadItems: %v", err)
+	}
+	dlBItems, _ := dlBRes.Items()
+	dlBMissing, _ := dlBRes.Missing()
+	if dlBItems.Len() != 0 || dlBMissing.Len() != 1 {
+		dlBRel()
+		t.Fatalf("expected Peer B PeerNode.DownloadItems to get 0 items and 1 missing, got items=%d missing=%d", dlBItems.Len(), dlBMissing.Len())
+	}
+	dlBRel()
+
+	// 2d. Peer A (the legitimate owner!) pulls p1 over BOTH /tbr/stream/2.0.0 and PeerNode.DownloadItems -> succeeds!
+	pulledA, st := runStreamBatch(peerAPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePull, Flags: rpc.FlagTypePeerShard, Hash: p1Arr}, Data: bytes.NewReader(nil)},
+	}, true)
+	if st != 0 || len(pulledA) != 1 || !bytes.Equal(pulledA[0], p1Data) {
+		t.Fatalf("expected owning Peer A stream pull to return exact piece bytes (status=0), got status=%d items=%d", st, len(pulledA))
+	}
+
+	peerAStub := rpc.PeerNode(capnp.NewClient(NewRPCHandler(eng, peerAPK).NewServer()))
+	defer peerAStub.Release()
+	dlAFut, dlARel := peerAStub.DownloadItems(ctx, func(p rpc.PeerNode_downloadItems_Params) error {
+		cl, _ := p.NewChecksums(1)
+		_ = cl.Set(0, p1Arr[:])
+		return nil
+	})
+	dlARes, err := dlAFut.Struct()
+	if err != nil {
+		dlARel()
+		t.Fatalf("Peer A PeerNode.DownloadItems: %v", err)
+	}
+	dlAItems, _ := dlARes.Items()
+	if dlAItems.Len() != 1 {
+		dlARel()
+		t.Fatalf("expected owning Peer A PeerNode.DownloadItems to return 1 item, got %d", dlAItems.Len())
+	}
+	gotAData, _ := dlAItems.At(0).Data()
+	if !bytes.Equal(gotAData, p1Data) {
+		dlARel()
+		t.Fatalf("owning Peer A PeerNode.DownloadItems payload mismatch")
+	}
+	dlARel()
+
+	// 3. Blocked & Rejected peer enforcement across all upload/download/announce/challenge paths.
+	rejectedPK := strings.Repeat("c3", 48)
+	_, _ = db.ExecContext(ctx, "INSERT INTO peers (public_key, ip_address, status) VALUES (?, '/ip4/198.51.100.30/tcp/8080', 'rejected')", rejectedPK)
+	if err := eng.PreparePeerUpload(ctx, rejectedPK, []rpc.Metadata{{Hash: p3Hex, Size: pieceSize, Type: 1}}); err == nil {
+		t.Fatalf("expected rejected peer PreparePeerUpload to fail")
+	}
+	if _, err := eng.OfferPeerItems(ctx, rejectedPK, []rpc.Metadata{{Hash: p1Hex, Size: 0, Type: 1}}); err == nil {
+		t.Fatalf("expected rejected peer OfferPeerItems to fail")
+	}
+
+	// Block Peer A -> even though Peer A owns p1, all operations (announce, audit, challenge, upload, pull) must now be denied!
+	_, _ = db.ExecContext(ctx, "UPDATE peers SET status = 'blocked' WHERE public_key = ?", peerAPK)
+	if _, err := eng.AnnouncePeer(ctx, peerAPK, "/ip4/198.51.100.10/tcp/8080", "", "dht"); err == nil {
+		t.Fatalf("expected blocked peer AnnouncePeer to fail")
+	}
+	if _, err := eng.OfferPeerItems(ctx, peerAPK, []rpc.Metadata{{Hash: p1Hex, Size: 0, Type: 1}}); err == nil {
+		t.Fatalf("expected blocked peer OfferPeerItems audit to fail")
+	}
+	if _, err := eng.ChallengePiece(ctx, peerAPK, p1Arr[:], 0); err == nil {
+		t.Fatalf("expected blocked peer ChallengePiece to fail")
+	}
+	if _, _, err := eng.GetHostedItemsForPeer(ctx, peerAPK, []string{p1Hex}); err == nil {
+		t.Fatalf("expected blocked peer GetHostedItemsForPeer to fail")
+	}
+	if _, st := runStreamBatch(peerAPK, []rpc.StreamItem{
+		{Header: rpc.StreamItemHeader{OpCode: rpc.OpCodePull, Flags: rpc.FlagTypePeerShard, Hash: p1Arr}, Data: bytes.NewReader(nil)},
+	}, true); st != 3 {
+		t.Fatalf("expected blocked peer stream pull to fail with status=3, got %d", st)
+	}
+
+	// 4. Trusted peer contract quota and non_renewing / expired enforcement.
+	var peerBID int64
+	_ = db.QueryRowContext(ctx, "SELECT id FROM peers WHERE public_key = ?", peerBPK).Scan(&peerBID)
+	eng.applyAgreedContract(ctx, peerBID, pieceSize, 3600) // Active contract capped at 1 piece (1024 bytes)
+
+	p4Data, _, p4Hex := makePiece(0x44)
+	p5Data, _, p5Hex := makePiece(0x55)
+	if err := eng.UploadPeerItems(ctx, peerBPK, []rpc.ItemData{{Meta: rpc.Metadata{Hash: p4Hex, Size: pieceSize, Type: 1}, Data: p4Data}}); err != nil {
+		t.Fatalf("trusted peer upload within contract quota failed: %v", err)
+	}
+	if err := eng.PreparePeerUpload(ctx, peerBPK, []rpc.Metadata{{Hash: p5Hex, Size: pieceSize, Type: 1}}); err == nil {
+		t.Fatalf("expected trusted peer PreparePeerUpload exceeding contract quota to fail")
+	}
+	if err := eng.UploadPeerItems(ctx, peerBPK, []rpc.ItemData{{Meta: rpc.Metadata{Hash: p5Hex, Size: pieceSize, Type: 1}, Data: p5Data}}); err == nil {
+		t.Fatalf("expected trusted peer UploadPeerItems exceeding contract quota to fail")
+	}
+
+	// Increase contract quota, then mark contract non_renewing -> regular RS pieces rejected, special rescue shard allowed until expiry!
+	eng.applyAgreedContract(ctx, peerBID, 4*pieceSize, 3600)
+	_, _ = db.ExecContext(ctx, "UPDATE peer_contracts SET status = ? WHERE peer_id = ?", ContractStatusNonRenewing, peerBID)
+	if err := eng.PreparePeerUpload(ctx, peerBPK, []rpc.Metadata{{Hash: p5Hex, Size: pieceSize, Type: 1, IsSpecial: false}}); err == nil {
+		t.Fatalf("expected non_renewing contract to reject new regular RS piece upload")
+	}
+	if err := eng.PreparePeerUpload(ctx, peerBPK, []rpc.Metadata{{Hash: p5Hex, Size: pieceSize, Type: 1, IsSpecial: true}}); err != nil {
+		t.Fatalf("expected non_renewing contract to still permit mirrored IsSpecial rescue shard until expiry: %v", err)
+	}
+	_, _ = db.ExecContext(ctx, "UPDATE peer_contracts SET status = ? WHERE peer_id = ?", ContractStatusExpired, peerBID)
+	if err := eng.PreparePeerUpload(ctx, peerBPK, []rpc.Metadata{{Hash: p5Hex, Size: pieceSize, Type: 1, IsSpecial: true}}); err == nil {
+		t.Fatalf("expected expired contract to reject all new uploads")
 	}
 }

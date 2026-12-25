@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -95,7 +94,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	}
 }
 
-func (e *Engine) handleUnifiedBatch(ctx context.Context, peerID peer.ID, pubKeyHex string, pqConn *tls.Conn, receiver *rpc.StreamReceiver, batchHdr rpc.BatchHeader) bool {
+func (e *Engine) handleUnifiedBatch(ctx context.Context, peerID peer.ID, pubKeyHex string, pqConn io.ReadWriter, receiver *rpc.StreamReceiver, batchHdr rpc.BatchHeader) bool {
 	// Acquire concurrency semaphore slot only while actively processing a batch.
 	e.streamSemaphore <- struct{}{}
 	defer func() { <-e.streamSemaphore }()
@@ -133,7 +132,10 @@ func (e *Engine) handleUnifiedBatch(ctx context.Context, peerID peer.ID, pubKeyH
 				clientPullHashes = append(clientPullHashes, checksumHex)
 				return nil
 			}
-			// Peer shard pull: load file from BlobStore
+			// Peer shard pull: verify caller owns this hosted shard before reading from BlobStore
+			if err := e.authorizeHostedShardPull(ctx, pubKeyHex, checksumHex); err != nil {
+				return err
+			}
 			key := "peer_" + checksumHex
 			f, err := e.BlobStore.Get(ctx, key)
 			if err != nil {
@@ -201,7 +203,13 @@ func (e *Engine) handleUnifiedBatch(ctx context.Context, peerID peer.ID, pubKeyH
 		status = 1 // Generic error
 		if strings.Contains(err.Error(), "checksum mismatch") {
 			status = 2
-		} else if strings.Contains(err.Error(), "quota") || strings.Contains(err.Error(), "limit") || strings.Contains(err.Error(), "not trusted") {
+		} else if strings.Contains(err.Error(), "quota") ||
+			strings.Contains(err.Error(), "limit") ||
+			strings.Contains(err.Error(), "not trusted") ||
+			strings.Contains(err.Error(), "not authorized") ||
+			strings.Contains(err.Error(), "blocked") ||
+			strings.Contains(err.Error(), "rejected") ||
+			strings.Contains(err.Error(), "quarantined") {
 			status = 3
 		}
 	}
@@ -354,16 +362,28 @@ func (e *Engine) finalizePeerShard(callerPubKeyHex, pendingKeyHex, contentHashHe
 	meta := metaVal.(PendingStreamMeta)
 
 	ctx := context.Background()
-	if callerPubKeyHex != "" {
+	if callerPubKeyHex == "" {
+		os.Remove(tmpPath)
+		return fmt.Errorf("unauthenticated peer shard push rejected for %s", pendingKeyHex)
+	}
+	if callerPubKeyHex != "insecure-local-client" {
 		callerID, err := e.GetPeerIDByPubKey(ctx, callerPubKeyHex)
 		if err != nil || callerID != meta.PeerID {
 			os.Remove(tmpPath)
 			return fmt.Errorf("pending shard metadata peer mismatch for %s", pendingKeyHex)
 		}
+		if err := e.checkPeerQuotaWithSpecial(ctx, callerPubKeyHex, int64(size), meta.IsSpecial); err != nil {
+			os.Remove(tmpPath)
+			return err
+		}
 	}
-	if meta.Size > 0 && meta.Size != size {
+	if meta.Size == 0 || meta.Size != size {
 		os.Remove(tmpPath)
 		return fmt.Errorf("shard size mismatch for %s: expected %d, got %d", pendingKeyHex, meta.Size, size)
+	}
+	if err := e.CheckGlobalStorageLimit(ctx, int64(size)); err != nil {
+		os.Remove(tmpPath)
+		return err
 	}
 
 	if err := e.BlobStore.PutFile(ctx, "peer_"+contentHashHex, tmpPath, int64(size)); err != nil {
