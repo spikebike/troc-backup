@@ -66,6 +66,8 @@ type FileArchive struct {
 	UID           uint32
 	GID           uint32
 	Mode          uint32
+	Dev           uint64
+	Inode         uint64
 	PlainHash     string
 	SymlinkTarget string
 	Chunks        []ChunkArchive
@@ -179,6 +181,85 @@ func (c *sessionDedupCache) len() int {
 	return n
 }
 
+type hardlinkSnapshotKey struct {
+	backupID int64
+	dev      uint64
+	ino      uint64
+	mtime    int64
+	mtimeNs  int64
+	size     int64
+}
+
+type hardlinkSnapshotEntry struct {
+	plainHash string
+	chunks    []ChunkArchive
+	ok        bool
+	done      chan struct{}
+}
+
+// hardlinkDedupCache avoids re-reading, re-hashing, and re-compressing multi-linked
+// inodes (st_nlink > 1) multiple times within a backup run. Single-link files
+// (st_nlink <= 1) bypass this map entirely so memory stays O(multi-linked inodes).
+type hardlinkDedupCache struct {
+	mu      sync.Mutex
+	entries map[hardlinkSnapshotKey]*hardlinkSnapshotEntry
+}
+
+func newHardlinkDedupCache() *hardlinkDedupCache {
+	return &hardlinkDedupCache{
+		entries: make(map[hardlinkSnapshotKey]*hardlinkSnapshotEntry),
+	}
+}
+
+func (c *hardlinkDedupCache) lookupOrClaim(key hardlinkSnapshotKey) (*hardlinkSnapshotEntry, bool) {
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return existing, true
+	}
+	entry := &hardlinkSnapshotEntry{done: make(chan struct{})}
+	c.entries[key] = entry
+	c.mu.Unlock()
+	return entry, false
+}
+
+func (c *hardlinkDedupCache) complete(key hardlinkSnapshotKey, entry *hardlinkSnapshotEntry, plainHash string, chunks []ChunkArchive) {
+	cloned := make([]ChunkArchive, len(chunks))
+	copy(cloned, chunks)
+	entry.plainHash = plainHash
+	entry.chunks = cloned
+	entry.ok = true
+	close(entry.done)
+}
+
+func (c *hardlinkDedupCache) fail(key hardlinkSnapshotKey, entry *hardlinkSnapshotEntry) {
+	entry.ok = false
+	close(entry.done)
+
+	c.mu.Lock()
+	if c.entries[key] == entry {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *hardlinkDedupCache) evictByChunkHash(encHashHex string) {
+	c.mu.Lock()
+	for k, e := range c.entries {
+		select {
+		case <-e.done:
+			for _, ch := range e.chunks {
+				if ch.EncHash == encHashHex {
+					delete(c.entries, k)
+					break
+				}
+			}
+		default:
+		}
+	}
+	c.mu.Unlock()
+}
+
 type chunkWorkItem struct {
 	seq     int
 	buf     []byte
@@ -234,6 +315,7 @@ type CryptoPool struct {
 	chunkJobChan       chan chunkWorkItem
 	encryptor          *crypto.ChunkEncryptor
 	sessionCache       *sessionDedupCache
+	hardlinkCache      *hardlinkDedupCache
 	cipherSem          chan struct{} // Caps total in-flight ciphertext buffers without upfront allocation
 	cipherFree         chan []byte   // Lazy reusable free-list of ciphertext buffers
 	cipherBufCap       int
@@ -303,8 +385,9 @@ func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, arch
 		Verbose:      verbose,
 		Compress:     compress,
 		Stats:        stats,
-		encryptor:    enc,
-		sessionCache: newSessionDedupCache(defaultMaxSessionCache),
+		encryptor:     enc,
+		sessionCache:  newSessionDedupCache(defaultMaxSessionCache),
+		hardlinkCache: newHardlinkDedupCache(),
 		cipherSem:    make(chan struct{}, poolSize),
 		cipherFree:   make(chan []byte, poolSize),
 		zstdSem:      make(chan struct{}, numWorkers),
@@ -410,6 +493,9 @@ func (p *CryptoPool) closeZstdPool() {
 func (p *CryptoPool) invalidateCachedChunk(key chunkKey, encHashHex string) {
 	if p.sessionCache != nil {
 		p.sessionCache.evict(key)
+	}
+	if p.hardlinkCache != nil {
+		p.hardlinkCache.evictByChunkHash(encHashHex)
 	}
 	if z := p.zeroChunk.Load(); z != nil && z.encHash == encHashHex {
 		p.zeroChunk.CompareAndSwap(z, nil)
@@ -677,12 +763,20 @@ func extractOwnerAndPerm(info os.FileInfo) (uid, gid uint32, perm os.FileMode) {
 	return uid, gid, info.Mode().Perm()
 }
 
+func extractDevInoNlink(info os.FileInfo) (dev, ino, nlink uint64) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		return uint64(stat.Dev), uint64(stat.Ino), uint64(stat.Nlink)
+	}
+	return 0, 0, 1
+}
+
 func (p *CryptoPool) archiveSymlink(job FileJob, fullPath string, info os.FileInfo) error {
 	target, err := os.Readlink(fullPath)
 	if err != nil {
 		return fmt.Errorf("readlink error: %w", err)
 	}
 	fileUID, fileGID, fileMode := extractOwnerAndPerm(info)
+	dev, ino, _ := extractDevInoNlink(info)
 	targetSize := int64(len(target))
 	p.ArchiveChan <- FileArchive{
 		DirPath:       job.DirPath,
@@ -695,6 +789,8 @@ func (p *CryptoPool) archiveSymlink(job FileJob, fullPath string, info os.FileIn
 		UID:           fileUID,
 		GID:           fileGID,
 		Mode:          uint32(fileMode),
+		Dev:           dev,
+		Inode:         ino,
 		PlainHash:     hex.EncodeToString(crypto.Hash([]byte(target))),
 		SymlinkTarget: target,
 	}
@@ -785,14 +881,18 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 	if err != nil {
 		return FileArchive{}, 0, false, err
 	}
-	defer inFile.Close()
+	defer func() {
+		if inFile != nil {
+			_ = inFile.Close()
+		}
+	}()
 
 	fileUID, fileGID, fileMode := extractOwnerAndPerm(openInfo)
+	dev, ino, nlink := extractDevInoNlink(openInfo)
 	preMtime := openInfo.ModTime().Unix()
 	preMtimeNs := int64(openInfo.ModTime().Nanosecond())
 	preSize := openInfo.Size()
 
-	fullPlainHasher := blake3.New(32, nil)
 	archive := FileArchive{
 		DirPath:  job.DirPath,
 		FileName: job.FileName,
@@ -804,8 +904,69 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 		UID:      fileUID,
 		GID:      fileGID,
 		Mode:     uint32(fileMode),
+		Dev:      dev,
+		Inode:    ino,
 		Chunks:   []ChunkArchive{},
 	}
+
+	var hlKey hardlinkSnapshotKey
+	var hlEntry *hardlinkSnapshotEntry
+	if nlink > 1 && ino != 0 && p.hardlinkCache != nil {
+		hlKey = hardlinkSnapshotKey{
+			backupID: job.BackupID,
+			dev:      dev,
+			ino:      ino,
+			mtime:    preMtime,
+			mtimeNs:  preMtimeNs,
+			size:     preSize,
+		}
+		var loaded bool
+		hlEntry, loaded = p.hardlinkCache.lookupOrClaim(hlKey)
+		if loaded {
+			// Release FD while waiting on the primary hardlink reader.
+			_ = inFile.Close()
+			inFile = nil
+			select {
+			case <-hlEntry.done:
+				if hlEntry.ok {
+					chunksCopy := make([]ChunkArchive, len(hlEntry.chunks))
+					copy(chunksCopy, hlEntry.chunks)
+					archive.PlainHash = hlEntry.plainHash
+					archive.Chunks = chunksCopy
+					return archive, 0, false, nil
+				}
+			case <-time.After(5 * time.Minute):
+				return FileArchive{}, 0, false, fmt.Errorf("timeout waiting for hardlink peer (%d:%d)", dev, ino)
+			}
+			// Primary reader observed a mid-read mutation or error; reopen and read normally.
+			inFile, openInfo, err = openRegularNoFollow(fullPath)
+			if err != nil {
+				return FileArchive{}, 0, false, err
+			}
+			fileUID, fileGID, fileMode = extractOwnerAndPerm(openInfo)
+			dev, ino, _ = extractDevInoNlink(openInfo)
+			preMtime = openInfo.ModTime().Unix()
+			preMtimeNs = int64(openInfo.ModTime().Nanosecond())
+			preSize = openInfo.Size()
+			archive.Mtime = preMtime
+			archive.MtimeNs = preMtimeNs
+			archive.Size = preSize
+			archive.UID = fileUID
+			archive.GID = fileGID
+			archive.Mode = uint32(fileMode)
+			archive.Dev = dev
+			archive.Inode = ino
+			hlEntry = nil
+		} else {
+			defer func() {
+				if hlEntry != nil {
+					p.hardlinkCache.fail(hlKey, hlEntry)
+				}
+			}()
+		}
+	}
+
+	fullPlainHasher := blake3.New(32, nil)
 
 	threshold := p.LargeFileThreshold
 	if threshold <= 0 {
@@ -872,6 +1033,10 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 
 	archive.Size = totalRead
 	archive.PlainHash = hex.EncodeToString(fullPlainHasher.Sum(nil))
+	if hlEntry != nil {
+		p.hardlinkCache.complete(hlKey, hlEntry, archive.PlainHash, archive.Chunks)
+		hlEntry = nil
+	}
 	return archive, totalRead, false, nil
 }
 

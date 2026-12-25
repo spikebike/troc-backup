@@ -1248,3 +1248,162 @@ func TestEmptyDirectoriesReadOnlyDirAndPointInTimeRestore(t *testing.T) {
 		t.Fatalf("expected expired deleted directory purged by retention, got %d remaining", remainingDeletedDirs)
 	}
 }
+
+func TestHardlinkBackupReadDedupSingleDownloadAndRestore(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	for _, sub := range []string{"dirA", "dirB/nested"} {
+		if err := os.MkdirAll(filepath.Join(srcDir, sub), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+	}
+
+	const blockSize = 64 * 1024
+	const fileSize = 4 * blockSize // 256 KiB (4 chunks)
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xff)
+	}
+
+	originPath := filepath.Join(srcDir, "dirA", "origin.bin")
+	if err := os.WriteFile(originPath, payload, 0640); err != nil {
+		t.Fatalf("write origin.bin: %v", err)
+	}
+	tFixed := time.Unix(1700012345, 654321987)
+	if err := os.Chtimes(originPath, tFixed, tFixed); err != nil {
+		t.Fatalf("chtimes origin.bin: %v", err)
+	}
+
+	linkRels := []string{
+		"dirA/origin.bin",
+		"dirA/link_1.bin",
+		"dirA/link_2.bin",
+		"dirB/link_3.bin",
+		"dirB/nested/link_4.bin",
+	}
+	for _, rel := range linkRels[1:] {
+		if err := os.Link(originPath, filepath.Join(srcDir, rel)); err != nil {
+			t.Fatalf("os.Link %s: %v", rel, err)
+		}
+	}
+
+	key := bytes.Repeat([]byte{0x7D}, 32)
+	database, err := clientdb.InitClientDB(filepath.Join(tmp, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	baseRPC := newMemBlobRPC()
+
+	// Run Backup #1 manually with BackupStats so we can assert CryptoPool read the
+	// 5-way hardlinked 256 KiB file from disk ONLY ONCE (BytesRead == 256 KiB, FilesRead == 5).
+	dbJobChan := make(chan clientdb.DBJob, 256)
+	dbDone := clientdb.StartDBWriter(database, dbJobChan)
+	resCh := make(chan clientdb.DBResult, 1)
+	dbJobChan <- clientdb.DBJob{
+		Query:      "INSERT INTO backups (id, start_time, status) VALUES (1, CURRENT_TIMESTAMP, 'running')",
+		ResultChan: resCh,
+	}
+	if r := <-resCh; r.Err != nil {
+		t.Fatalf("insert backup 1: %v", r.Err)
+	}
+	jobChan := make(chan FileJob, 32)
+	uploadChan := make(chan UploadJob, 64)
+	archiveChan := make(chan FileArchive, 32)
+	stats := NewBackupStats()
+
+	crawler := NewCrawler(database, dbJobChan, []string{srcDir}, jobChan, 2, false)
+	uploader := NewUploader(dbJobChan, uploadChan, baseRPC, 1, 10, false, false, 1, stats)
+	stateManager := NewStateManager(database, dbJobChan, archiveChan, false)
+	cryptoPool := NewCryptoPool(key, 4, uploadChan, archiveChan, false, true, stats, 10, 1)
+	cryptoPool.SetBlockSize(blockSize)
+
+	go stateManager.Start()
+	uploader.Start()
+	cryptoPool.Start(jobChan)
+	crawler.Start(1)
+	cryptoPool.Wait()
+	close(uploadChan)
+	close(archiveChan)
+	uploader.Wait()
+	stateManager.Wait()
+	finCh := make(chan clientdb.DBResult, 1)
+	dbJobChan <- clientdb.DBJob{
+		Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = 1",
+		ResultChan: finCh,
+	}
+	<-finCh
+	close(dbJobChan)
+	<-dbDone
+
+	if stats.FilesRead.Load() != int64(len(linkRels)) {
+		t.Fatalf("expected FilesRead=%d, got %d", len(linkRels), stats.FilesRead.Load())
+	}
+	if stats.BytesRead.Load() != fileSize {
+		t.Fatalf("expected hardlink read dedup to read %d bytes once from disk, got %d bytes", fileSize, stats.BytesRead.Load())
+	}
+
+	// Restore full tree via streamingMemRPC and verify:
+	// 1. Chunks were downloaded only ONCE (1 batch call for 4 chunks, not 5 calls).
+	// 2. All 5 restored paths share the exact same inode and nlink == 5.
+	streamRPC := &streamingMemRPC{memBlobRPC: baseRPC}
+	outTree := filepath.Join(tmp, "restored_tree")
+	restorer := NewRestorer(database, streamRPC, key, outTree, false)
+	restorer.SetWorkers(4)
+	if err := restorer.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore tree: %v", err)
+	}
+	if streamRPC.streamCalls.Load() != 1 {
+		t.Fatalf("expected primary hardlink downloaded once (1 stream call), got %d calls", streamRPC.streamCalls.Load())
+	}
+
+	var expectedIno uint64
+	for i, rel := range linkRels {
+		p := filepath.Join(outTree, rel)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat restored %s: %v", rel, err)
+		}
+		_, ino, nlink := extractDevInoNlink(fi)
+		if ino == 0 {
+			t.Fatalf("expected non-zero inode for %s", rel)
+		}
+		if nlink != uint64(len(linkRels)) {
+			t.Fatalf("expected nlink=%d on %s, got %d", len(linkRels), rel, nlink)
+		}
+		if i == 0 {
+			expectedIno = ino
+		} else if ino != expectedIno {
+			t.Fatalf("expected %s to share inode %d with primary link, got %d", rel, expectedIno, ino)
+		}
+		gotBytes, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(gotBytes, payload) {
+			t.Fatalf("content mismatch on restored hardlink %s (err=%v)", rel, err)
+		}
+	}
+
+	// VerifyBackupAgainstDir passes on the restored hardlink tree.
+	rep, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{
+		BackupRoot: srcDir,
+		LocalDir:   outTree,
+	})
+	if err != nil {
+		t.Fatalf("VerifyBackupAgainstDir: %v", err)
+	}
+	if rep.IdenticalCount != len(linkRels) || rep.ChangedCount != 0 || rep.MissingCount != 0 || rep.ExtraCount != 0 {
+		t.Fatalf("unexpected verify report: %+v", rep)
+	}
+
+	// Single-file restore of any individual hardlink peer works standalone too.
+	outSingle := filepath.Join(tmp, "restored_single")
+	singleTarget := filepath.Join(srcDir, "dirB/nested/link_4.bin")
+	if err := NewRestorer(database, baseRPC, key, outSingle, false).Restore(ctx, singleTarget, 0); err != nil {
+		t.Fatalf("single-file restore of hardlink peer failed: %v", err)
+	}
+	gotSingle, err := os.ReadFile(filepath.Join(outSingle, "link_4.bin"))
+	if err != nil || !bytes.Equal(gotSingle, payload) {
+		t.Fatalf("single-file restored content mismatch (err=%v)", err)
+	}
+}

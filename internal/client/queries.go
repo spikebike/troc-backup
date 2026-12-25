@@ -18,13 +18,15 @@ type dirFileState struct {
 	MtimeNs       int64
 	Size          int64
 	SymlinkTarget string
+	Dev           uint64
+	Inode         uint64
 }
 
 // getDirectoryFileStates fetches the latest modification time (including sub-second
-// nanoseconds), size, and symlink target for each active file in dirPath.
+// nanoseconds), size, symlink target, and (dev, inode) identity for each active file in dirPath.
 func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime, v.mtime_ns, v.size, v.symlink_target
+		SELECT f.filename, v.mtime, v.mtime_ns, v.size, v.symlink_target, v.dev, v.inode
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
@@ -41,7 +43,10 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 	for rows.Next() {
 		var name string
 		var st dirFileState
-		if err := rows.Scan(&name, &st.Mtime, &st.MtimeNs, &st.Size, &st.SymlinkTarget); err == nil {
+		var devI64, inoI64 int64
+		if err := rows.Scan(&name, &st.Mtime, &st.MtimeNs, &st.Size, &st.SymlinkTarget, &devI64, &inoI64); err == nil {
+			st.Dev = uint64(devI64)
+			st.Inode = uint64(inoI64)
 			dbFiles[name] = st
 		}
 	}
@@ -414,16 +419,16 @@ func insertFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64,
 }
 
 // insertFileVersion synchronously inserts a file version and returns its ID.
-func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime, mtimeNs, size int64, plainHash string, uid, gid uint32, mode uint32, symlinkTarget string) (int64, error) {
+func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime, mtimeNs, size int64, plainHash string, uid, gid uint32, mode uint32, symlinkTarget string, dev, inode uint64) (int64, error) {
 	resChan := make(chan db.DBResult)
 	var versionID int64
 	dbJobChan <- db.DBJob{
 		Query: `
-			INSERT INTO file_versions (file_id, backup_id, mtime, mtime_ns, size, hash_plain, uid, gid, mode, symlink_target)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO file_versions (file_id, backup_id, mtime, mtime_ns, size, hash_plain, uid, gid, mode, symlink_target, dev, inode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING id
 		`,
-		Args:       []interface{}{fileID, backupID, mtime, mtimeNs, size, plainHash, uid, gid, mode, symlinkTarget},
+		Args:       []interface{}{fileID, backupID, mtime, mtimeNs, size, plainHash, uid, gid, mode, symlinkTarget, int64(dev), int64(inode)},
 		ResultChan: resChan,
 		Scan: func(row *sql.Row) error {
 			return row.Scan(&versionID)
@@ -478,18 +483,27 @@ func CheckRestorableFile(db *sql.DB, ctx context.Context, dirPath, fileName stri
 	return count, err
 }
 
-// FindRestorablePaths finds all live (non-deleted) files inside targetPath or its
-// strict child subdirectories (avoiding sibling prefix collisions like /data/photos
-// matching /data/photos_old, and respecting targetBackupID so files created in later
-// backups or deleted on/before targetBackupID are excluded).
-func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, targetBackupID int64) ([]string, error) {
+// RestorableFileEntry holds a live file path and its hardlink/content identity
+// as of a specific backup snapshot so Restorer can reconstruct hardlink groups.
+type RestorableFileEntry struct {
+	FullPath      string
+	Dev           uint64
+	Inode         uint64
+	Size          int64
+	PlainHash     string
+	SymlinkTarget string
+}
+
+// FindRestorableFiles finds all live (non-deleted) files inside targetPath or its
+// strict child subdirectories (respecting targetBackupID when > 0), returning each
+// file's (dev, inode, size, hash_plain, symlink_target) for hardlink reconstruction.
+func FindRestorableFiles(db *sql.DB, ctx context.Context, targetPath string, targetBackupID int64) ([]RestorableFileEntry, error) {
 	targetPath = filepath.Clean(targetPath)
 	sep := string(os.PathSeparator)
 
 	var wherePath string
 	var pathArgs []any
 	if strings.HasSuffix(targetPath, sep) {
-		// Filesystem root such as "/" or "C:\"
 		wherePath = "d.full_path LIKE ?"
 		pathArgs = append(pathArgs, targetPath+"%")
 	} else {
@@ -503,7 +517,7 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 	var args []any
 	if targetBackupID > 0 {
 		query = `
-			SELECT d.full_path, f.filename
+			SELECT d.full_path, f.filename, v.dev, v.inode, v.size, v.hash_plain, v.symlink_target
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
@@ -519,9 +533,17 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 		args = append(args, pathArgs...)
 	} else {
 		query = `
-			SELECT d.full_path, f.filename
+			SELECT d.full_path, f.filename,
+			       COALESCE(v.dev, 0), COALESCE(v.inode, 0),
+			       COALESCE(v.size, 0), COALESCE(v.hash_plain, ''), COALESCE(v.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
+			LEFT JOIN file_versions v ON v.id = (
+				SELECT v2.id FROM file_versions v2
+				WHERE v2.file_id = f.id AND v2.deleted = 0
+				ORDER BY v2.id DESC
+				LIMIT 1
+			)
 			WHERE ` + wherePath + ` AND f.deleted = 0
 			ORDER BY d.full_path ASC, f.filename ASC
 		`
@@ -534,15 +556,36 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 	}
 	defer rows.Close()
 
-	var files []string
+	var entries []RestorableFileEntry
 	for rows.Next() {
 		var dPath, fName string
-		if err := rows.Scan(&dPath, &fName); err != nil {
+		var devI64, inoI64 int64
+		var e RestorableFileEntry
+		if err := rows.Scan(&dPath, &fName, &devI64, &inoI64, &e.Size, &e.PlainHash, &e.SymlinkTarget); err != nil {
 			return nil, err
 		}
-		files = append(files, filepath.Join(dPath, fName))
+		e.FullPath = filepath.Join(dPath, fName)
+		e.Dev = uint64(devI64)
+		e.Inode = uint64(inoI64)
+		entries = append(entries, e)
 	}
-	return files, rows.Err()
+	return entries, rows.Err()
+}
+
+// FindRestorablePaths finds all live (non-deleted) files inside targetPath or its
+// strict child subdirectories (avoiding sibling prefix collisions like /data/photos
+// matching /data/photos_old, and respecting targetBackupID so files created in later
+// backups or deleted on/before targetBackupID are excluded).
+func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, targetBackupID int64) ([]string, error) {
+	entries, err := FindRestorableFiles(db, ctx, targetPath, targetBackupID)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, len(entries))
+	for i, e := range entries {
+		files[i] = e.FullPath
+	}
+	return files, nil
 }
 
 // RestorableDirMeta holds recorded directory metadata (including empty directories)
@@ -650,6 +693,8 @@ type FileVersionMeta struct {
 	GID           int
 	Mode          uint32
 	SymlinkTarget string
+	Dev           uint64
+	Inode         uint64
 }
 
 // GetFileVersionMeta fetches the requested live version (returning sql.ErrNoRows
@@ -658,25 +703,26 @@ type FileVersionMeta struct {
 func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID int64) (FileVersionMeta, error) {
 	var meta FileVersionMeta
 	var delInt int
+	var devI64, inoI64 int64
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, hash_plain, mtime, mtime_ns, uid, gid, mode, symlink_target, deleted
+			SELECT id, size, hash_plain, mtime, mtime_ns, uid, gid, mode, symlink_target, dev, inode, deleted
 			FROM file_versions 
 			WHERE file_id = ? AND backup_id <= ?
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget, &delInt)
+		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget, &devI64, &inoI64, &delInt)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT v.id, v.size, v.hash_plain, v.mtime, v.mtime_ns, v.uid, v.gid, v.mode, v.symlink_target,
+			SELECT v.id, v.size, v.hash_plain, v.mtime, v.mtime_ns, v.uid, v.gid, v.mode, v.symlink_target, v.dev, v.inode,
 			       CASE WHEN f.deleted != 0 OR v.deleted != 0 THEN 1 ELSE 0 END
 			FROM file_versions v
 			JOIN files f ON f.id = v.file_id
 			WHERE v.file_id = ? 
 			ORDER BY v.id DESC 
 			LIMIT 1
-		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget, &delInt)
+		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget, &devI64, &inoI64, &delInt)
 	}
 	if err != nil {
 		return meta, err
@@ -684,6 +730,8 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	if delInt != 0 {
 		return FileVersionMeta{}, sql.ErrNoRows
 	}
+	meta.Dev = uint64(devI64)
+	meta.Inode = uint64(inoI64)
 	return meta, nil
 }
 

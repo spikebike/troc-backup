@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -256,9 +257,22 @@ type resolvedRestoreDir struct {
 	meta    RestorableDirMeta
 }
 
+type hardlinkGroupKey struct {
+	dev           uint64
+	inode         uint64
+	size          int64
+	plainHash     string
+	symlinkTarget string
+}
+
+type hardlinkRestorePeer struct {
+	primaryFullPath string
+	linkFullPath    string
+}
+
 // Restore intelligently determines if the target is a file or a directory pattern
-// and restores all matching directories (including empty directories) and files
-// using a two-phase bottom-up directory metadata pass.
+// and restores all matching directories (including empty directories), files, and
+// hardlink groups using a two-phase bottom-up directory metadata pass.
 func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupID int64) error {
 	dirPath := filepath.Dir(targetPath)
 	fileName := filepath.Base(targetPath)
@@ -269,7 +283,7 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	}
 
 	// Try as a directory prefix (querying both files and directory snapshots)
-	filesToRestore, err := FindRestorablePaths(r.DB, ctx, targetPath, targetBackupID)
+	restorableEntries, err := FindRestorableFiles(r.DB, ctx, targetPath, targetBackupID)
 	if err != nil {
 		return fmt.Errorf("query restorable files: %w", err)
 	}
@@ -277,8 +291,35 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	if err != nil {
 		return fmt.Errorf("query restorable directories: %w", err)
 	}
-	if len(filesToRestore) == 0 && len(dirsToRestore) == 0 {
+	if len(restorableEntries) == 0 && len(dirsToRestore) == 0 {
 		return fmt.Errorf("no files found matching %s", targetPath)
+	}
+
+	// Partition restorableEntries so each multi-linked (dev, inode) group is
+	// downloaded, decrypted, verified, and written once as a primary file, and all
+	// additional links are reconstructed via os.Link inside r.OutputDir.
+	primaryByGroup := make(map[hardlinkGroupKey]string)
+	primaryFiles := make([]string, 0, len(restorableEntries))
+	var hardlinkPeers []hardlinkRestorePeer
+	for _, entry := range restorableEntries {
+		if entry.Inode != 0 {
+			gk := hardlinkGroupKey{
+				dev:           entry.Dev,
+				inode:         entry.Inode,
+				size:          entry.Size,
+				plainHash:     entry.PlainHash,
+				symlinkTarget: entry.SymlinkTarget,
+			}
+			if primaryPath, exists := primaryByGroup[gk]; exists {
+				hardlinkPeers = append(hardlinkPeers, hardlinkRestorePeer{
+					primaryFullPath: primaryPath,
+					linkFullPath:    entry.FullPath,
+				})
+				continue
+			}
+			primaryByGroup[gk] = entry.FullPath
+		}
+		primaryFiles = append(primaryFiles, entry.FullPath)
 	}
 
 	// Phase 1a: Create all live directories (including empty directories) with
@@ -328,8 +369,15 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 		resolvedDirs = append(resolvedDirs, resolvedRestoreDir{dstPath: dstDir, meta: d})
 	}
 
-	// Phase 1b: Restore all files (serially or concurrently across pooled workers).
-	fileRestoreErr := r.restoreFilesBatch(ctx, filesToRestore, targetBackupID, targetPath)
+	// Phase 1b: Restore all primary files (serially or concurrently across pooled workers).
+	fileRestoreErr := r.restoreFilesBatch(ctx, primaryFiles, targetBackupID, targetPath)
+
+	// Phase 1c: Reconstruct hardlinks inside r.OutputDir before Phase 2 locks any
+	// read-only (0500) parent directories or sets final directory mtimes.
+	var hardlinkErr error
+	if ctx.Err() == nil && len(hardlinkPeers) > 0 {
+		hardlinkErr = r.restoreHardlinkPeers(ctx, hardlinkPeers, targetBackupID, targetPath)
+	}
 
 	// Phase 2: Apply directory ownership, nanosecond mtime, and final permissions
 	// bottom-up (deepest child directory first, root directory last) so child
@@ -347,7 +395,82 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 		}
 	}
 
-	return fileRestoreErr
+	if fileRestoreErr != nil {
+		return fileRestoreErr
+	}
+	return hardlinkErr
+}
+
+func (r *Restorer) restoreHardlinkPeers(ctx context.Context, peers []hardlinkRestorePeer, targetBackupID int64, targetPath string) error {
+	var failedCount int
+	var lastErr error
+
+	for _, hp := range peers {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		srcOutPath, err := ResolveRestorePath(r.OutputDir, hp.primaryFullPath, targetPath)
+		if err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("unsafe hardlink source %q: %w", hp.primaryFullPath, err)
+			continue
+		}
+		dstOutPath, err := ResolveRestorePath(r.OutputDir, hp.linkFullPath, targetPath)
+		if err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("unsafe hardlink destination %q: %w", hp.linkFullPath, err)
+			continue
+		}
+		if err := ensureNoSymlinkParent(r.OutputDir, srcOutPath); err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("unsafe hardlink source %q: %w", hp.primaryFullPath, err)
+			continue
+		}
+		if err := ensureNoSymlinkParent(r.OutputDir, dstOutPath); err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("unsafe hardlink destination %q: %w", hp.linkFullPath, err)
+			continue
+		}
+		if _, err := os.Lstat(srcOutPath); err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("hardlink primary %q unavailable: %w", hp.primaryFullPath, err)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dstOutPath), 0755); err != nil {
+			failedCount++
+			lastErr = fmt.Errorf("create hardlink parent dir for %q: %w", dstOutPath, err)
+			continue
+		}
+		if fi, lErr := os.Lstat(dstOutPath); lErr == nil && !fi.IsDir() {
+			_ = os.Remove(dstOutPath)
+		}
+
+		if linkErr := os.Link(srcOutPath, dstOutPath); linkErr != nil {
+			// Fall back to a standalone copy only when the target filesystem does not
+			// support hardlinks (e.g. FAT32/exFAT returning EPERM/ENOTSUP/EXDEV).
+			if errors.Is(linkErr, syscall.EPERM) || errors.Is(linkErr, syscall.ENOTSUP) ||
+				errors.Is(linkErr, syscall.EOPNOTSUPP) || errors.Is(linkErr, syscall.EXDEV) {
+				log.Printf("Warning: filesystem rejected hardlink %s -> %s (%v); restoring standalone copy", dstOutPath, srcOutPath, linkErr)
+				if copyErr := r.RestoreFile(ctx, hp.linkFullPath, targetBackupID, targetPath); copyErr != nil {
+					failedCount++
+					lastErr = copyErr
+				}
+				continue
+			}
+			log.Printf("Failed to hardlink %s -> %s: %v", dstOutPath, srcOutPath, linkErr)
+			failedCount++
+			lastErr = linkErr
+			continue
+		}
+		if r.Verbose {
+			log.Printf("Restored hardlink %s -> %s", hp.linkFullPath, hp.primaryFullPath)
+		}
+	}
+
+	if failedCount > 0 {
+		return fmt.Errorf("failed to restore %d of %d hardlink(s) (last error: %w)", failedCount, len(peers), lastErr)
+	}
+	return nil
 }
 
 func (r *Restorer) restoreFilesBatch(ctx context.Context, filesToRestore []string, targetBackupID int64, targetPath string) error {

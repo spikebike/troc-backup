@@ -521,6 +521,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		fsMtime := info.ModTime().Unix()
 		fsMtimeNs := int64(info.ModTime().Nanosecond())
 		fsSize := info.Size()
+		fsDev, fsIno, _ := extractDevInoNlink(info)
 		isSymlink := info.Mode()&os.ModeSymlink != 0
 
 		changed := false
@@ -531,6 +532,9 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 				changed = true
 			} else if fsMtime != dbState.Mtime || (dbState.MtimeNs >= 0 && fsMtimeNs != dbState.MtimeNs) {
 				// Newer or older mtime (e.g. tar/cp -p/git checkout) or sub-second modification
+				changed = true
+			} else if dbState.Inode != 0 && fsIno != 0 && (fsDev != dbState.Dev || fsIno != dbState.Inode) {
+				// Underlying inode changed (e.g. broken hardlink or atomic temp-file rename with preserved mtime/size)
 				changed = true
 			} else if isSymlink {
 				if target, rlErr := os.Readlink(filepath.Join(cleanDir, name)); rlErr == nil && target != dbState.SymlinkTarget {

@@ -195,9 +195,18 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 		return nil, fmt.Errorf("walk local directory %q: %w", absLocalDir, err)
 	}
 
-	// Compare every backed-up file against disk (size check + full-file BLAKE3).
+	// Compare every backed-up file against disk (size check + full-file BLAKE3,
+	// caching multi-linked local inodes so hardlink groups aren't hashed N times).
 	emptyHash := hex.EncodeToString(blake3.New(32, nil).Sum(nil))
 	copyBuf := make([]byte, 128*1024)
+	type localInodeCacheKey struct {
+		dev     uint64
+		ino     uint64
+		mtime   int64
+		mtimeNs int64
+		size    int64
+	}
+	hardlinkHashCache := make(map[localInodeCacheKey]string)
 
 	for _, relSlash := range expectedOrder {
 		if ctx.Err() != nil {
@@ -302,17 +311,36 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 			continue
 		}
 
-		actualHash, err := hashFileBLAKE3(localPath, copyBuf)
-		if err != nil {
-			report.ChangedCount++
-			report.Diffs = append(report.Diffs, VerifyDiff{
-				RelPath:    relSlash,
-				Kind:       VerifyChanged,
-				Reason:     fmt.Sprintf("read error: %v", err),
-				BackupSize: exp.Size,
-				LocalSize:  info.Size(),
-			})
-			continue
+		var actualHash string
+		dev, ino, nlink := extractDevInoNlink(info)
+		cacheKey := localInodeCacheKey{
+			dev:     dev,
+			ino:     ino,
+			mtime:   info.ModTime().Unix(),
+			mtimeNs: int64(info.ModTime().Nanosecond()),
+			size:    info.Size(),
+		}
+		if nlink > 1 && ino != 0 {
+			if cached, ok := hardlinkHashCache[cacheKey]; ok {
+				actualHash = cached
+			}
+		}
+		if actualHash == "" {
+			actualHash, err = hashFileBLAKE3(localPath, copyBuf)
+			if err != nil {
+				report.ChangedCount++
+				report.Diffs = append(report.Diffs, VerifyDiff{
+					RelPath:    relSlash,
+					Kind:       VerifyChanged,
+					Reason:     fmt.Sprintf("read error: %v", err),
+					BackupSize: exp.Size,
+					LocalSize:  info.Size(),
+				})
+				continue
+			}
+			if nlink > 1 && ino != 0 {
+				hardlinkHashCache[cacheKey] = actualHash
+			}
 		}
 
 		expectedHash := exp.PlainHash
