@@ -372,16 +372,17 @@ func (c *Crawler) Start(backupID int64) {
 
 	var activeRoots []string
 	for _, dir := range c.BackupDirs {
-		if c.isExcluded(dir) {
+		cleanRoot := filepath.Clean(dir)
+		if c.isExcluded(cleanRoot) {
 			if c.Verbose {
-				log.Printf("Skipping excluded root directory: %s", dir)
+				log.Printf("Skipping excluded root directory: %s", cleanRoot)
 			}
 			continue
 		}
-		activeRoots = append(activeRoots, filepath.Clean(dir))
-		log.Printf("Syncing directory root: %s", dir)
+		activeRoots = append(activeRoots, cleanRoot)
+		log.Printf("Syncing directory root: %s", cleanRoot)
 		wg.Add(1)
-		dirQueue <- dir
+		dirQueue <- cleanRoot
 	}
 
 	wg.Wait()
@@ -422,38 +423,72 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 
 	var subDirs []string
 
-	// 1. Fetch DB state for this directory by joining on full_path (100% read-only)
-	dbFiles, err := getDirectoryFileStates(c.DB, dirPath)
-	if err != nil {
-		log.Printf("DB query error for %s: %v", dirPath, err)
-		return nil
-	}
-
-	// 2. Read filesystem state
-	entries, err := os.ReadDir(dirPath)
+	// 1. Stat directory via Lstat (refusing to follow mid-crawl symlink swaps)
+	dirInfo, err := os.Lstat(cleanDir)
 	if err != nil {
 		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
 			c.recordSkippedSubtree(cleanDir)
 		}
-		log.Printf("Failed to read dir %s: %v", dirPath, err)
+		log.Printf("Failed to stat dir %s: %v", cleanDir, err)
+		return nil
+	}
+	if !dirInfo.IsDir() {
+		return nil
+	}
+
+	// 2. Fetch DB state for this directory by joining on full_path (100% read-only)
+	dbFiles, err := getDirectoryFileStates(c.DB, cleanDir)
+	if err != nil {
+		log.Printf("DB query error for %s: %v", cleanDir, err)
+		return nil
+	}
+
+	// 3. Read filesystem state
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			c.recordSkippedSubtree(cleanDir)
+		}
+		log.Printf("Failed to read dir %s: %v", cleanDir, err)
 		return nil
 	}
 
 	// Honor CACHEDIR.TAG (Cache Directory Tagging Spec) and .nobackup markers.
 	if c.ExcludeCaches {
-		if tagged, marker := isCacheTaggedDir(dirPath, entries); tagged {
+		if tagged, marker := isCacheTaggedDir(cleanDir, entries); tagged {
 			c.skippedCacheDirs.Add(1)
 			c.recordSkippedSubtree(cleanDir)
 			if c.Verbose {
-				log.Printf("Skipping cache/excluded directory (%s): %s", marker, dirPath)
+				log.Printf("Skipping cache/excluded directory (%s): %s", marker, cleanDir)
 			}
 			return nil
 		}
 	}
 
+	// Record directory metadata (including empty directories) whenever new, revived,
+	// or changed since the previous backup; dry-run passes DBJobChan == nil so no
+	// SQLite writes occur.
+	if c.DBJobChan != nil && c.CurrentBackupID > 0 && c.DB != nil {
+		dirUID, dirGID, dirPerm := extractOwnerAndPerm(dirInfo)
+		dirMode := uint32(dirPerm)
+		dirMtime := dirInfo.ModTime().Unix()
+		dirMtimeNs := int64(dirInfo.ModTime().Nanosecond())
+		dbDirSt, metaErr := getDirectoryMetaState(c.DB, cleanDir)
+		if metaErr != nil {
+			log.Printf("DB directory meta query error for %s: %v", cleanDir, metaErr)
+		} else {
+			metaChanged := !dbDirSt.Exists || dbDirSt.DirDeleted || !dbDirSt.HasSnapshot || dbDirSt.SnapDeleted ||
+				dbDirSt.Mtime != dirMtime || dbDirSt.MtimeNs != dirMtimeNs ||
+				dbDirSt.UID != dirUID || dbDirSt.GID != dirGID || dbDirSt.Mode != dirMode
+			if metaChanged {
+				recordDirectorySnapshot(c.DBJobChan, cleanDir, c.CurrentBackupID, dirMtime, dirMtimeNs, dirUID, dirGID, dirMode)
+			}
+		}
+	}
+
 	fsFiles := make(map[string]os.DirEntry)
 	for _, entry := range entries {
-		fullPath := filepath.Join(dirPath, entry.Name())
+		fullPath := filepath.Join(cleanDir, entry.Name())
 		if c.isExcluded(fullPath) {
 			if entry.IsDir() {
 				c.recordSkippedSubtree(filepath.Clean(fullPath))
@@ -498,7 +533,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 				// Newer or older mtime (e.g. tar/cp -p/git checkout) or sub-second modification
 				changed = true
 			} else if isSymlink {
-				if target, rlErr := os.Readlink(filepath.Join(dirPath, name)); rlErr == nil && target != dbState.SymlinkTarget {
+				if target, rlErr := os.Readlink(filepath.Join(cleanDir, name)); rlErr == nil && target != dbState.SymlinkTarget {
 					changed = true
 				}
 			} else if fsSize != dbState.Size {
@@ -513,7 +548,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 			dirNewChangedFiles++
 			dirNewChangedBytes += fsSize
 			c.JobChan <- FileJob{
-				DirPath:  dirPath,
+				DirPath:  cleanDir,
 				FileName: name,
 				BackupID: c.CurrentBackupID,
 				Deleted:  false,
@@ -524,7 +559,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 			dirNewChangedFiles++
 			dirNewChangedBytes += fsSize
 			c.JobChan <- FileJob{
-				DirPath:  dirPath,
+				DirPath:  cleanDir,
 				FileName: name,
 				BackupID: c.CurrentBackupID,
 				Deleted:  false,
@@ -537,8 +572,8 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 
 	if dirNewChangedFiles > 0 {
 		c.churnMu.Lock()
-		c.dirChurn[dirPath] = DirChurnStat{
-			Dir:   dirPath,
+		c.dirChurn[cleanDir] = DirChurnStat{
+			Dir:   cleanDir,
 			Files: dirNewChangedFiles,
 			Bytes: dirNewChangedBytes,
 		}
@@ -552,7 +587,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 			c.deletedBytes.Add(dbState.Size)
 			// Mark as deleted in state manager later
 			c.JobChan <- FileJob{
-				DirPath:  dirPath,
+				DirPath:  cleanDir,
 				FileName: name,
 				BackupID: c.CurrentBackupID,
 				Deleted:  true,
@@ -675,6 +710,9 @@ func (c *Crawler) sweepDeletedDirectories(activeRoots []string) {
 				BackupID: c.CurrentBackupID,
 				Deleted:  true,
 			}
+		}
+		if c.DBJobChan != nil && c.CurrentBackupID > 0 {
+			markDirectoryDeleted(c.DBJobChan, dbDir, c.CurrentBackupID)
 		}
 	}
 }

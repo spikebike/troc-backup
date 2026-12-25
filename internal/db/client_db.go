@@ -28,20 +28,28 @@ CREATE TABLE IF NOT EXISTS backups (
     uploaded_files INTEGER DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS directory_backups (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    backup_id INTEGER NOT NULL,
-    dir_id INTEGER NOT NULL,
-    completed_at DATETIME NOT NULL,
-    FOREIGN KEY(backup_id) REFERENCES backups(id),
-    FOREIGN KEY(dir_id) REFERENCES directories(id)
-);
-
 CREATE TABLE IF NOT EXISTS directories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     full_path TEXT UNIQUE NOT NULL,
     first_seen DATETIME NOT NULL,
-    last_seen DATETIME NOT NULL
+    last_seen DATETIME NOT NULL,
+    deleted BOOLEAN NOT NULL DEFAULT 0,
+    deleted_at DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS directory_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    backup_id INTEGER NOT NULL,
+    dir_id INTEGER NOT NULL,
+    mtime INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT -1,
+    uid INTEGER NOT NULL DEFAULT 0,
+    gid INTEGER NOT NULL DEFAULT 0,
+    mode INTEGER NOT NULL DEFAULT 0,
+    deleted BOOLEAN NOT NULL DEFAULT 0,
+    completed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(backup_id) REFERENCES backups(id) ON DELETE CASCADE,
+    FOREIGN KEY(dir_id) REFERENCES directories(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS files (
@@ -88,6 +96,7 @@ CREATE TABLE IF NOT EXISTS file_blobs (
 -- Indexes for fast lookups during directory crawls and syncs.
 -- Note: directories(full_path) already has an implicit UNIQUE auto-index, so no
 -- redundant secondary index is created.
+CREATE INDEX IF NOT EXISTS idx_directory_backups_dir_id ON directory_backups(dir_id);
 CREATE INDEX IF NOT EXISTS idx_file_versions_file_id ON file_versions(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_blobs_hash_encrypted ON file_blobs(hash_encrypted);
 `

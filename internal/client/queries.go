@@ -48,8 +48,112 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 	return dbFiles, nil
 }
 
-// getActiveDirsUnderRoots returns all directory paths under roots that currently
-// have at least one active (deleted = 0) file in backup.db.
+type dirMetaState struct {
+	Exists      bool
+	DirDeleted  bool
+	HasSnapshot bool
+	SnapDeleted bool
+	Mtime       int64
+	MtimeNs     int64
+	UID         uint32
+	GID         uint32
+	Mode        uint32
+}
+
+// getDirectoryMetaState fetches the latest recorded metadata snapshot for dirPath
+// so unchanged directories incur zero SQLite writes during incremental crawls.
+func getDirectoryMetaState(database *sql.DB, dirPath string) (dirMetaState, error) {
+	var st dirMetaState
+	var dirDel, hasSnap, snapDel int
+	err := database.QueryRow(`
+		SELECT d.deleted,
+		       CASE WHEN db.id IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE(db.deleted, 0),
+		       COALESCE(db.mtime, 0),
+		       COALESCE(db.mtime_ns, -1),
+		       COALESCE(db.uid, 0),
+		       COALESCE(db.gid, 0),
+		       COALESCE(db.mode, 0)
+		FROM directories d
+		LEFT JOIN directory_backups db ON db.id = (
+			SELECT db2.id FROM directory_backups db2
+			WHERE db2.dir_id = d.id
+			ORDER BY db2.id DESC
+			LIMIT 1
+		)
+		WHERE d.full_path = ?
+	`, dirPath).Scan(&dirDel, &hasSnap, &snapDel, &st.Mtime, &st.MtimeNs, &st.UID, &st.GID, &st.Mode)
+	if err == sql.ErrNoRows {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	st.Exists = true
+	st.DirDeleted = dirDel != 0
+	st.HasSnapshot = hasSnap != 0
+	st.SnapDeleted = snapDel != 0
+	return st, nil
+}
+
+// recordDirectorySnapshot upserts an active directory row and appends a point-in-time
+// directory_backups metadata snapshot via DBWriter without blocking scanner threads.
+func recordDirectorySnapshot(dbJobChan chan<- db.DBJob, dirPath string, backupID, mtime, mtimeNs int64, uid, gid, mode uint32) {
+	dbJobChan <- db.DBJob{
+		Query: `
+			INSERT INTO directories (full_path, first_seen, last_seen, deleted, deleted_at)
+			VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, NULL)
+			ON CONFLICT(full_path) DO UPDATE SET
+				last_seen = CURRENT_TIMESTAMP,
+				deleted = 0,
+				deleted_at = NULL
+		`,
+		Args:       []any{dirPath},
+		ResultChan: make(chan db.DBResult, 1),
+	}
+	dbJobChan <- db.DBJob{
+		Query: `
+			INSERT INTO directory_backups (backup_id, dir_id, mtime, mtime_ns, uid, gid, mode, deleted, completed_at)
+			SELECT ?, id, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP
+			FROM directories
+			WHERE full_path = ?
+		`,
+		Args:       []any{backupID, mtime, mtimeNs, uid, gid, mode, dirPath},
+		ResultChan: make(chan db.DBResult, 1),
+	}
+}
+
+// markDirectoryDeleted records a point-in-time directory deletion tombstone in
+// directory_backups (when backupID > 0 and the directory is currently active)
+// and marks directories.deleted = 1.
+func markDirectoryDeleted(dbJobChan chan<- db.DBJob, dirPath string, backupID int64) {
+	if backupID > 0 {
+		dbJobChan <- db.DBJob{
+			Query: `
+				INSERT INTO directory_backups (backup_id, dir_id, mtime, mtime_ns, uid, gid, mode, deleted, completed_at)
+				SELECT ?, id, 0, -1, 0, 0, 0, 1, CURRENT_TIMESTAMP
+				FROM directories
+				WHERE full_path = ? AND deleted = 0
+			`,
+			Args:       []any{backupID, dirPath},
+			ResultChan: make(chan db.DBResult, 1),
+		}
+	}
+	dbJobChan <- db.DBJob{
+		Query: `
+			UPDATE directories
+			SET deleted = 1,
+			    deleted_at = COALESCE(deleted_at, CURRENT_TIMESTAMP),
+			    last_seen = CURRENT_TIMESTAMP
+			WHERE full_path = ? AND deleted = 0
+		`,
+		Args:       []any{dirPath},
+		ResultChan: make(chan db.DBResult, 1),
+	}
+}
+
+// getActiveDirsUnderRoots returns all directory paths under roots that are currently
+// active (d.deleted = 0, including empty directories) or still hold active files.
 func getActiveDirsUnderRoots(database *sql.DB, roots []string) ([]string, error) {
 	if database == nil || len(roots) == 0 {
 		return nil, nil
@@ -79,10 +183,10 @@ func getActiveDirsUnderRoots(database *sql.DB, roots []string) ([]string, error)
 	}
 
 	q := `
-		SELECT DISTINCT d.full_path
+		SELECT d.full_path
 		FROM directories d
-		JOIN files f ON f.dir_id = d.id
-		WHERE f.deleted = 0 AND (` + strings.Join(clauses, " OR ") + `)
+		WHERE (` + strings.Join(clauses, " OR ") + `)
+		  AND (d.deleted = 0 OR EXISTS (SELECT 1 FROM files f WHERE f.dir_id = d.id AND f.deleted = 0))
 	`
 	rows, err := database.Query(q, args...)
 	if err != nil {
@@ -232,15 +336,18 @@ func fetchDirID(database *sql.DB, dirPath string) (int64, error) {
 	return dirID, err
 }
 
-// insertDirID syncronously inserts or updates a directory and returns its ID.
+// insertDirID synchronously inserts or updates an active directory and returns its ID.
 func insertDirID(dbJobChan chan<- db.DBJob, dirPath string) (int64, error) {
 	resChan := make(chan db.DBResult)
 	var dirID int64
 	dbJobChan <- db.DBJob{
 		Query: `
-			INSERT INTO directories (full_path, first_seen, last_seen)
-			VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-			ON CONFLICT(full_path) DO UPDATE SET last_seen = CURRENT_TIMESTAMP
+			INSERT INTO directories (full_path, first_seen, last_seen, deleted, deleted_at)
+			VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, NULL)
+			ON CONFLICT(full_path) DO UPDATE SET
+				last_seen = CURRENT_TIMESTAMP,
+				deleted = 0,
+				deleted_at = NULL
 			RETURNING id;
 		`,
 		Args:       []interface{}{dirPath},
@@ -335,15 +442,6 @@ func insertFileBlob(dbJobChan chan<- db.DBJob, versionID int64, encHash string, 
 	dbJobChan <- db.DBJob{
 		Query:      "INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence, compressed) VALUES (?, ?, ?, ?, ?)",
 		Args:       []interface{}{versionID, encHash, size, sequence, compressedInt},
-		ResultChan: make(chan db.DBResult, 1),
-	}
-}
-
-// markDirectoryBackedUp asynchronously records a directory backup for a job.
-func markDirectoryBackedUp(dbJobChan chan<- db.DBJob, backupID, dirID int64) {
-	dbJobChan <- db.DBJob{
-		Query:      "INSERT INTO directory_backups (backup_id, dir_id, completed_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-		Args:       []interface{}{backupID, dirID},
 		ResultChan: make(chan db.DBResult, 1),
 	}
 }
@@ -445,6 +543,86 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 		files = append(files, filepath.Join(dPath, fName))
 	}
 	return files, rows.Err()
+}
+
+// RestorableDirMeta holds recorded directory metadata (including empty directories)
+// as of a specific backup snapshot.
+type RestorableDirMeta struct {
+	FullPath string
+	Mtime    int64
+	MtimeNs  int64
+	UID      int
+	GID      int
+	Mode     uint32
+}
+
+// FindRestorableDirectories returns all live (non-deleted) directories inside
+// targetPath or its strict child subdirectories as of targetBackupID (0 = latest),
+// including empty directories with zero files.
+func FindRestorableDirectories(db *sql.DB, ctx context.Context, targetPath string, targetBackupID int64) ([]RestorableDirMeta, error) {
+	targetPath = filepath.Clean(targetPath)
+	sep := string(os.PathSeparator)
+
+	var wherePath string
+	var pathArgs []any
+	if strings.HasSuffix(targetPath, sep) {
+		wherePath = "d.full_path LIKE ?"
+		pathArgs = append(pathArgs, targetPath+"%")
+	} else {
+		prefix := targetPath + sep
+		upper := targetPath + string(sep[0]+1)
+		wherePath = "(d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))"
+		pathArgs = append(pathArgs, targetPath, prefix, upper)
+	}
+
+	var query string
+	var args []any
+	if targetBackupID > 0 {
+		query = `
+			SELECT d.full_path, db.mtime, db.mtime_ns, db.uid, db.gid, db.mode
+			FROM directories d
+			JOIN directory_backups db ON db.id = (
+				SELECT db2.id FROM directory_backups db2
+				WHERE db2.dir_id = d.id AND db2.backup_id <= ?
+				ORDER BY db2.id DESC
+				LIMIT 1
+			)
+			WHERE ` + wherePath + ` AND db.deleted = 0
+			ORDER BY d.full_path ASC
+		`
+		args = append(args, targetBackupID)
+		args = append(args, pathArgs...)
+	} else {
+		query = `
+			SELECT d.full_path, db.mtime, db.mtime_ns, db.uid, db.gid, db.mode
+			FROM directories d
+			JOIN directory_backups db ON db.id = (
+				SELECT db2.id FROM directory_backups db2
+				WHERE db2.dir_id = d.id
+				ORDER BY db2.id DESC
+				LIMIT 1
+			)
+			WHERE ` + wherePath + ` AND d.deleted = 0 AND db.deleted = 0
+			ORDER BY d.full_path ASC
+		`
+		args = append(args, pathArgs...)
+	}
+
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var dirs []RestorableDirMeta
+	for rows.Next() {
+		var dm RestorableDirMeta
+		if err := rows.Scan(&dm.FullPath, &dm.Mtime, &dm.MtimeNs, &dm.UID, &dm.GID, &dm.Mode); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, dm)
+	}
+	return dirs, rows.Err()
 }
 
 // GetFileIDByPathAndName fetches the file ID for exact dirPath + fileName.

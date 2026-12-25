@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -250,26 +251,108 @@ func NewRestorer(db *sql.DB, rpcClient RPCClient, key []byte, outputDir string, 
 	}
 }
 
+type resolvedRestoreDir struct {
+	dstPath string
+	meta    RestorableDirMeta
+}
+
 // Restore intelligently determines if the target is a file or a directory pattern
-// and restores all matching files.
+// and restores all matching directories (including empty directories) and files
+// using a two-phase bottom-up directory metadata pass.
 func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupID int64) error {
 	dirPath := filepath.Dir(targetPath)
 	fileName := filepath.Base(targetPath)
 
-	var count int
-	var err error
-
-	count, err = CheckRestorableFile(r.DB, ctx, dirPath, fileName, targetBackupID)
-
+	count, err := CheckRestorableFile(r.DB, ctx, dirPath, fileName, targetBackupID)
 	if err == nil && count > 0 {
 		return r.RestoreFile(ctx, targetPath, targetBackupID, targetPath)
 	}
 
-	// Try as a directory prefix
+	// Try as a directory prefix (querying both files and directory snapshots)
 	filesToRestore, err := FindRestorablePaths(r.DB, ctx, targetPath, targetBackupID)
-
-	if len(filesToRestore) == 0 {
+	if err != nil {
+		return fmt.Errorf("query restorable files: %w", err)
+	}
+	dirsToRestore, err := FindRestorableDirectories(r.DB, ctx, targetPath, targetBackupID)
+	if err != nil {
+		return fmt.Errorf("query restorable directories: %w", err)
+	}
+	if len(filesToRestore) == 0 && len(dirsToRestore) == 0 {
 		return fmt.Errorf("no files found matching %s", targetPath)
+	}
+
+	// Phase 1a: Create all live directories (including empty directories) with
+	// owner-writable 0700 permissions so private directories (e.g. 0700 ~/.ssh) are
+	// never briefly world-readable and read-only directories (e.g. 0500) accept
+	// their restored child entries during Phase 1b.
+	cleanTarget := filepath.Clean(targetPath)
+	cleanOutput := filepath.Clean(r.OutputDir)
+	resolvedDirs := make([]resolvedRestoreDir, 0, len(dirsToRestore))
+	for _, d := range dirsToRestore {
+		var dstDir string
+		if filepath.Clean(d.FullPath) == cleanTarget {
+			if r.OutputDir == "" {
+				return fmt.Errorf("empty output directory")
+			}
+			dstDir = cleanOutput
+		} else {
+			dstDir, err = ResolveRestorePath(r.OutputDir, d.FullPath, targetPath)
+			if err != nil {
+				return fmt.Errorf("unsafe restore directory path %q: %w", d.FullPath, err)
+			}
+			if err := ensureNoSymlinkParent(r.OutputDir, dstDir); err != nil {
+				return fmt.Errorf("unsafe restore directory path %q: %w", d.FullPath, err)
+			}
+		}
+
+		if fi, lErr := os.Lstat(dstDir); lErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("refusing to restore directory over non-directory %q", dstDir)
+			}
+			if fi.Mode().Perm()&0700 != 0700 {
+				_ = os.Chmod(dstDir, fi.Mode().Perm()|0700)
+			}
+		} else if os.IsNotExist(lErr) {
+			if parent := filepath.Dir(dstDir); parent != "" && parent != dstDir {
+				if err := os.MkdirAll(parent, 0755); err != nil {
+					return fmt.Errorf("failed to create parent directory for %q: %w", dstDir, err)
+				}
+			}
+			if err := os.Mkdir(dstDir, 0700); err != nil && !os.IsExist(err) {
+				return fmt.Errorf("failed to create directory %q: %w", dstDir, err)
+			}
+		} else {
+			return fmt.Errorf("stat output directory %q: %w", dstDir, lErr)
+		}
+
+		resolvedDirs = append(resolvedDirs, resolvedRestoreDir{dstPath: dstDir, meta: d})
+	}
+
+	// Phase 1b: Restore all files (serially or concurrently across pooled workers).
+	fileRestoreErr := r.restoreFilesBatch(ctx, filesToRestore, targetBackupID, targetPath)
+
+	// Phase 2: Apply directory ownership, nanosecond mtime, and final permissions
+	// bottom-up (deepest child directory first, root directory last) so child
+	// creation never clobbers parent mtimes and 0500/0400 parent modes never block
+	// finalizing deeper children.
+	if ctx.Err() == nil && len(resolvedDirs) > 0 {
+		sort.Slice(resolvedDirs, func(i, j int) bool {
+			if len(resolvedDirs[i].dstPath) != len(resolvedDirs[j].dstPath) {
+				return len(resolvedDirs[i].dstPath) > len(resolvedDirs[j].dstPath)
+			}
+			return resolvedDirs[i].dstPath > resolvedDirs[j].dstPath
+		})
+		for _, rd := range resolvedDirs {
+			r.applyDirectoryMetadata(rd.dstPath, rd.meta)
+		}
+	}
+
+	return fileRestoreErr
+}
+
+func (r *Restorer) restoreFilesBatch(ctx context.Context, filesToRestore []string, targetBackupID int64, targetPath string) error {
+	if len(filesToRestore) == 0 {
+		return nil
 	}
 
 	workers := r.effectiveWorkers()
@@ -791,11 +874,12 @@ func (r *Restorer) PrintHistory(ctx context.Context, relativePath string) error 
 	return nil
 }
 
-// createPrivateRestoreFile creates or truncates outPath with strict 0600
-// owner-only permissions (and without following an existing terminal symlink)
-// so sensitive files are never world-readable while being restored and verified.
+// createPrivateRestoreFile creates outPath with strict 0600 owner-only
+// permissions (unlinking any pre-existing terminal symlink or read-only file
+// first instead of following or failing on 0400/0500 files) so sensitive files
+// are never world-readable while being restored and verified.
 func createPrivateRestoreFile(outPath string) (*os.File, error) {
-	if fi, err := os.Lstat(outPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if fi, err := os.Lstat(outPath); err == nil && !fi.IsDir() {
 		_ = os.Remove(outPath)
 	}
 	f, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
@@ -842,6 +926,40 @@ func (r *Restorer) applyMetadata(path string, mtime int64, mtimeNs int64, uid, g
 		t := time.Unix(mtime, ns)
 		if err := os.Chtimes(path, t, t); err != nil {
 			log.Printf("Warning: failed to set mtime on %s: %v", path, err)
+		}
+	}
+}
+
+// applyDirectoryMetadata restores ownership, nanosecond modification time, and
+// permissions on a restored directory (verifying via Lstat that path is still a
+// real directory and applying Chmod last so read-only 0500/0400 modes never block
+// Chtimes or Chown).
+func (r *Restorer) applyDirectoryMetadata(path string, meta RestorableDirMeta) {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+
+	if meta.UID != 0 || meta.GID != 0 {
+		if err := os.Chown(path, meta.UID, meta.GID); err != nil {
+			log.Printf("Warning: failed to set ownership on directory %s: %v", path, err)
+		}
+	}
+
+	if meta.Mtime != 0 {
+		var ns int64
+		if meta.MtimeNs > 0 {
+			ns = meta.MtimeNs
+		}
+		t := time.Unix(meta.Mtime, ns)
+		if err := os.Chtimes(path, t, t); err != nil {
+			log.Printf("Warning: failed to set mtime on directory %s: %v", path, err)
+		}
+	}
+
+	if meta.Mode != 0 {
+		if err := os.Chmod(path, os.FileMode(meta.Mode)); err != nil {
+			log.Printf("Warning: failed to set permissions on directory %s: %v", path, err)
 		}
 	}
 }

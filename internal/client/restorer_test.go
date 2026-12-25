@@ -1079,3 +1079,172 @@ func TestRestorerPrivate0600CreationAndZstdDecompressionCap(t *testing.T) {
 		t.Fatalf("expected partial bomb.bin removed after decompression cap rejection, statErr=%v", statErr)
 	}
 }
+
+func TestEmptyDirectoriesReadOnlyDirAndPointInTimeRestore(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(tmp, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0700)
+			}
+			return nil
+		})
+	})
+
+	srcDir := filepath.Join(tmp, "src")
+	emptyVault := filepath.Join(srcDir, "empty_vault_0700")
+	nestedEmpty := filepath.Join(srcDir, "nested_0750", "leaf_empty")
+	ephemeralEmpty := filepath.Join(srcDir, "ephemeral_empty")
+	roDir := filepath.Join(srcDir, "readonly_0500")
+
+	for _, d := range []string{emptyVault, nestedEmpty, ephemeralEmpty, roDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	roFile := filepath.Join(roDir, "locked.txt")
+	if err := os.WriteFile(roFile, []byte("inside-0500-directory"), 0400); err != nil {
+		t.Fatalf("write locked.txt: %v", err)
+	}
+
+	if err := os.Chmod(emptyVault, 0700); err != nil {
+		t.Fatalf("chmod emptyVault: %v", err)
+	}
+	if err := os.Chmod(filepath.Dir(nestedEmpty), 0750); err != nil {
+		t.Fatalf("chmod nested_0750: %v", err)
+	}
+	if err := os.Chmod(nestedEmpty, 0700); err != nil {
+		t.Fatalf("chmod leaf_empty: %v", err)
+	}
+	if err := os.Chmod(ephemeralEmpty, 0755); err != nil {
+		t.Fatalf("chmod ephemeralEmpty: %v", err)
+	}
+	tVaultV1 := time.Unix(1700001001, 123456789)
+	tRoDir := time.Unix(1700001002, 987654321)
+	if err := os.Chtimes(emptyVault, tVaultV1, tVaultV1); err != nil {
+		t.Fatalf("chtimes emptyVault: %v", err)
+	}
+	if err := os.Chtimes(roDir, tRoDir, tRoDir); err != nil {
+		t.Fatalf("chtimes roDir: %v", err)
+	}
+	// Lock roDir down to 0500 (no write bit) AFTER creating locked.txt and setting mtime.
+	if err := os.Chmod(roDir, 0500); err != nil {
+		t.Fatalf("chmod roDir 0500: %v", err)
+	}
+
+	key := bytes.Repeat([]byte{0x6C}, 32)
+	database, err := clientdb.InitClientDB(filepath.Join(tmp, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+	rpc := newMemBlobRPC()
+
+	// Backup #1: initial snapshot.
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 1, true)
+
+	var snapCountAfterB1 int
+	if err := database.QueryRow("SELECT COUNT(*) FROM directory_backups").Scan(&snapCountAfterB1); err != nil {
+		t.Fatalf("count directory_backups B1: %v", err)
+	}
+	if snapCountAfterB1 != 6 {
+		t.Fatalf("expected 6 directory_backups rows after Backup #1, got %d", snapCountAfterB1)
+	}
+
+	// Backup #2: zero changes -> must NOT insert redundant directory_backups rows.
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 2, true)
+	var snapCountAfterB2 int
+	if err := database.QueryRow("SELECT COUNT(*) FROM directory_backups").Scan(&snapCountAfterB2); err != nil {
+		t.Fatalf("count directory_backups B2: %v", err)
+	}
+	if snapCountAfterB2 != snapCountAfterB1 {
+		t.Fatalf("expected unchanged directories to incur 0 extra directory_backups rows (got %d vs %d)", snapCountAfterB2, snapCountAfterB1)
+	}
+
+	// Backup #3: rmdir ephemeral_empty and chmod + touch empty_vault_0700 -> 0750.
+	if err := os.Remove(ephemeralEmpty); err != nil {
+		t.Fatalf("rmdir ephemeralEmpty: %v", err)
+	}
+	if err := os.Chmod(emptyVault, 0750); err != nil {
+		t.Fatalf("chmod emptyVault 0750: %v", err)
+	}
+	tVaultV3 := time.Unix(1700002002, 555444333)
+	if err := os.Chtimes(emptyVault, tVaultV3, tVaultV3); err != nil {
+		t.Fatalf("chtimes emptyVault v3: %v", err)
+	}
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 3, true)
+
+	// 1. Restore latest (Backup #3): ephemeral_empty absent, empty_vault_0700 has 0750 + tVaultV3,
+	//    readonly_0500 has locked.txt AND exact 0500 mode + tRoDir nanosecond mtime!
+	outLatest := filepath.Join(tmp, "out_latest")
+	if err := NewRestorer(database, rpc, key, outLatest, false).Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore latest: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(outLatest, "ephemeral_empty")); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted empty dir ephemeral_empty to be absent in latest restore, err=%v", err)
+	}
+	fiVaultLatest, err := os.Lstat(filepath.Join(outLatest, "empty_vault_0700"))
+	if err != nil || !fiVaultLatest.IsDir() || fiVaultLatest.Mode().Perm() != 0750 || !fiVaultLatest.ModTime().Equal(tVaultV3) {
+		t.Fatalf("unexpected empty_vault_0700 in latest restore: info=%v perm=%04o mtime=%v (want 0750, %v)",
+			fiVaultLatest, fiVaultLatest.Mode().Perm(), fiVaultLatest.ModTime(), tVaultV3)
+	}
+	fiRoDir, err := os.Lstat(filepath.Join(outLatest, "readonly_0500"))
+	if err != nil || !fiRoDir.IsDir() || fiRoDir.Mode().Perm() != 0500 || !fiRoDir.ModTime().Equal(tRoDir) {
+		t.Fatalf("unexpected readonly_0500 in latest restore: err=%v perm=%04o mtime=%v (want 0500, %v)",
+			err, fiRoDir.Mode().Perm(), fiRoDir.ModTime(), tRoDir)
+	}
+	gotLocked, err := os.ReadFile(filepath.Join(outLatest, "readonly_0500", "locked.txt"))
+	if err != nil || string(gotLocked) != "inside-0500-directory" {
+		t.Fatalf("unexpected locked.txt inside 0500 dir: err=%v data=%q", err, string(gotLocked))
+	}
+
+	// 2. Re-restoring over an already-locked 0500 output directory must also succeed cleanly.
+	if err := NewRestorer(database, rpc, key, outLatest, false).Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("re-restore over existing 0500 directory failed: %v", err)
+	}
+
+	// 3. Point-in-time restore of Backup #1: ephemeral_empty IS restored and empty_vault_0700 has 0700 + tVaultV1!
+	outV1 := filepath.Join(tmp, "out_v1")
+	if err := NewRestorer(database, rpc, key, outV1, false).Restore(ctx, srcDir, 1); err != nil {
+		t.Fatalf("Restore v1: %v", err)
+	}
+	fiEphV1, err := os.Lstat(filepath.Join(outV1, "ephemeral_empty"))
+	if err != nil || !fiEphV1.IsDir() || fiEphV1.Mode().Perm() != 0755 {
+		t.Fatalf("expected ephemeral_empty (0755) in Backup #1 restore, err=%v info=%v", err, fiEphV1)
+	}
+	fiVaultV1, err := os.Lstat(filepath.Join(outV1, "empty_vault_0700"))
+	if err != nil || fiVaultV1.Mode().Perm() != 0700 || !fiVaultV1.ModTime().Equal(tVaultV1) {
+		t.Fatalf("expected empty_vault_0700 mode=0700 mtime=%v in Backup #1 restore, got perm=%04o mtime=%v",
+			tVaultV1, fiVaultV1.Mode().Perm(), fiVaultV1.ModTime())
+	}
+
+	// 4. Restoring a subtree that consists ONLY of empty directories (0 files) succeeds!
+	outPureEmpty := filepath.Join(tmp, "out_pure_empty")
+	if err := NewRestorer(database, rpc, key, outPureEmpty, false).Restore(ctx, filepath.Join(srcDir, "nested_0750"), 0); err != nil {
+		t.Fatalf("Restore pure empty subtree: %v", err)
+	}
+	fiPureLeaf, err := os.Lstat(filepath.Join(outPureEmpty, "leaf_empty"))
+	if err != nil || !fiPureLeaf.IsDir() || fiPureLeaf.Mode().Perm() != 0700 {
+		t.Fatalf("expected pure-empty leaf_empty (0700) restored, err=%v info=%v", err, fiPureLeaf)
+	}
+
+	// 5. Retention cleanup expires deleted empty directory once older than KeepDeletedDays.
+	plan, err := PlanRetention(ctx, database, RetentionPolicy{KeepLast: 1, KeepDeletedDays: 7}, time.Now().UTC().Add(30*24*time.Hour))
+	if err != nil {
+		t.Fatalf("PlanRetention: %v", err)
+	}
+	if len(plan.ExpiredDeletedDirIDs) != 1 {
+		t.Fatalf("expected 1 expired deleted directory (ephemeral_empty), got %d", len(plan.ExpiredDeletedDirIDs))
+	}
+	if err := ApplyRetentionPlan(ctx, database, plan); err != nil {
+		t.Fatalf("ApplyRetentionPlan: %v", err)
+	}
+	var remainingDeletedDirs int
+	if err := database.QueryRow("SELECT COUNT(*) FROM directories WHERE deleted = 1").Scan(&remainingDeletedDirs); err != nil {
+		t.Fatalf("query remaining deleted dirs: %v", err)
+	}
+	if remainingDeletedDirs != 0 {
+		t.Fatalf("expected expired deleted directory purged by retention, got %d remaining", remainingDeletedDirs)
+	}
+}

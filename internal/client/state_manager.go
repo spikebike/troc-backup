@@ -15,20 +15,18 @@ type StateManager struct {
 	Verbose     bool
 	done        chan struct{}
 
-	dirCache        map[string]int64 // fullPath -> dir_id
-	dirBackupsCache map[int64]bool   // dir_id -> true (already logged this run)
+	dirCache map[string]int64 // fullPath -> dir_id
 }
 
 // NewStateManager creates a StateManager instance.
 func NewStateManager(database *sql.DB, dbJobChan chan<- db.DBJob, archiveChan <-chan FileArchive, verbose bool) *StateManager {
 	return &StateManager{
-		DB:              database,
-		DBJobChan:       dbJobChan,
-		ArchiveChan:     archiveChan,
-		Verbose:         verbose,
-		done:            make(chan struct{}),
-		dirCache:        make(map[string]int64),
-		dirBackupsCache: make(map[int64]bool),
+		DB:          database,
+		DBJobChan:   dbJobChan,
+		ArchiveChan: archiveChan,
+		Verbose:     verbose,
+		done:        make(chan struct{}),
+		dirCache:    make(map[string]int64),
 	}
 }
 
@@ -106,12 +104,6 @@ func (s *StateManager) processArchive(archive FileArchive) {
 	for _, chunk := range archive.Chunks {
 		// Link chunk to file
 		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.Sequence, chunk.Compressed)
-	}
-
-	// 4. Update directory tracking exactly once per backup ID run
-	if !s.dirBackupsCache[dirID] {
-		markDirectoryBackedUp(s.DBJobChan, archive.BackupID, dirID)
-		s.dirBackupsCache[dirID] = true
 	}
 
 	if s.Verbose {
