@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -57,23 +59,25 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 		log.Println("SelfBackupWorker: Starting backup of server database...")
 	}
 
-	// 1. Create a consistent snapshot using VACUUM INTO with a unique temp path
-	// (avoids filename collisions when multiple peers run self-backup in the same second).
-	tmpFile, err := os.CreateTemp("", "server_backup_*.db")
+	// 1. Create a consistent snapshot using VACUUM INTO inside an isolated 0700
+	// temporary directory so unprivileged local users cannot read the snapshot in /tmp.
+	tmpDir, err := os.MkdirTemp("", "tbr_self_backup_*")
 	if err != nil {
-		log.Printf("SelfBackupWorker: failed to allocate snapshot path: %v", err)
+		log.Printf("SelfBackupWorker: failed to create private snapshot dir: %v", err)
 		return
 	}
-	tempSnapshot := tmpFile.Name()
-	tmpFile.Close()
-	_ = os.Remove(tempSnapshot)
-	defer os.Remove(tempSnapshot)
+	_ = os.Chmod(tmpDir, 0700)
+	defer os.RemoveAll(tmpDir)
 
-	_, err = e.DB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", tempSnapshot))
+	tempSnapshot := filepath.Join(tmpDir, "snapshot.db")
+	escapedSnapshot := strings.ReplaceAll(tempSnapshot, "'", "''")
+
+	_, err = e.DB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escapedSnapshot))
 	if err != nil {
 		log.Printf("SelfBackupWorker: failed to create snapshot: %v", err)
 		return
 	}
+	_ = os.Chmod(tempSnapshot, 0600)
 
 	// 2. Read snapshot
 	dbData, err := os.ReadFile(tempSnapshot)

@@ -4,12 +4,44 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
-// InitDB initializes the server-side SQLite database.
+func isOnDiskSQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") || strings.Contains(trimmed, "mode=memory") {
+		return false
+	}
+	return true
+}
+
+func ensurePrivateSQLiteFile(dbPath string) error {
+	if !isOnDiskSQLitePath(dbPath) {
+		return nil
+	}
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("failed to open database file %s: %w", dbPath, err)
+	}
+	chmodErr := f.Chmod(0600)
+	closeErr := f.Close()
+	if chmodErr != nil {
+		return fmt.Errorf("failed to set 0600 permissions on %s: %w", dbPath, chmodErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close database file %s: %w", dbPath, closeErr)
+	}
+	return nil
+}
+
+// InitDB initializes the server-side SQLite database and enforces 0600 owner-only permissions.
 func InitDB(dbPath string) (*sql.DB, error) {
+	if err := ensurePrivateSQLiteFile(dbPath); err != nil {
+		return nil, err
+	}
 	// Enable WAL mode, busy timeout, synchronous=NORMAL on every pooled connection,
 	// and IMMEDIATE write transactions so concurrent readers+writers (e.g. continuous
 	// per-peer OutboundWorker uploads alongside QueueDir scans) wait on busy_timeout
@@ -188,7 +220,14 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	`
 
 	if _, err := db.Exec(query); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to create tables: %w", err)
+	}
+
+	if isOnDiskSQLitePath(dbPath) {
+		_ = os.Chmod(dbPath, 0600)
+		_ = os.Chmod(dbPath+"-wal", 0600)
+		_ = os.Chmod(dbPath+"-shm", 0600)
 	}
 
 	// Migrate hosted_shards to composite primary key and/or add ref_count if needed

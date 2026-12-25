@@ -64,9 +64,10 @@ If ransomware compromises a desktop (obtaining its local `client.yaml` with `hos
 
 ## Local Defense-in-Depth Hardening
 
-- **Owner-only (`0600`) local permissions:** `client.yaml`, `server.yaml`, `backup.db` (including `-wal`/`-shm` sidecars), and extracted recovery bundles enforce `0600` permissions on creation and automatically tighten pre-existing looser permissions on open/overwrite. During `client restore`, output files are created `0600` while streaming and decrypting chunks, and only receive their recorded POSIX permissions after full-file size and BLAKE3 plaintext checksum verification succeeds.
+- **Owner-only (`0600`) local permissions:** `client.yaml`, `server.yaml`, `backup.db`, `server_state.db` (including `-wal`/`-shm` sidecars), self-backup `VACUUM INTO` snapshots (created inside `0700` temporary directories), and extracted recovery bundles enforce `0600` permissions on creation and automatically tighten pre-existing looser permissions on open/overwrite. During `client restore`, output files are created `0600` while streaming and decrypting chunks, and only receive their recorded POSIX permissions after full-file size and BLAKE3 plaintext checksum verification succeeds.
 - **TOCTOU & symlink containment:** Regular files are opened with `O_NOFOLLOW` on both backup (preventing `Lstat`→`open` symlink swaps outside the backup root or hangs on swapped FIFOs) and restore/config writes (preventing writes through pre-existing terminal or parent symlinks). Files modified in-place mid-read are retried once and skipped if still mutating so torn multi-chunk snapshots are never committed to `backup.db`.
 - **Bounded decompression memory:** Zstandard decoders on restore and recovery cap window and per-chunk decoded memory (`64 MiB` default per chunk, scaling if a larger `crypto.block_size_bytes` is configured) and bound extracted recovery bundle entries (`4 GiB`), preventing decompression bombs from exhausting memory or disk.
+- **Hardened read-only status dashboard (`status_web`):** Defaults to loopback (`127.0.0.1:8081`), logs an explicit warning if bound to a non-loopback address without `status_web.auth_token`, compares Bearer/Basic tokens via fixed-size 32-byte BLAKE3 digests in constant time (preventing token-length timing leakage), and serves a SHA-256 `Content-Security-Policy` header without `'unsafe-inline'` scripts.
 
 ---
 
