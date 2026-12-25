@@ -861,12 +861,14 @@ func (e *Engine) AuthorizeAndCheckQuota(ctx context.Context, pubKeyHex string, i
 // OfferClientItems checks which of the offered client blobs the server already has,
 // enforcing client authorization/quota and recording per-client blob_owners on dedup hits.
 func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
-	var totalSize int64
 	for _, b := range items {
-		totalSize += b.Size
+		if b.Size < 0 {
+			return rpc.UploadPlan{}, fmt.Errorf("invalid item size %d", b.Size)
+		}
 	}
 
-	if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, totalSize); err != nil {
+	// Verify client trust status upfront (even for empty offers or Size==0 dry-run probes).
+	if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, 0); err != nil {
 		return rpc.UploadPlan{}, err
 	}
 
@@ -877,6 +879,37 @@ func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, item
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Charge quota only for distinct non-zero items that this client does not already
+	// actively own (preventing double-charging on re-offers while enforcing quota on
+	// cross-client dedup hits and resurrected soft-deleted blobs before mutating DB).
+	clientID, hasOwnerID, _ := resolveBlobOwnerID(ctx, e.DB, clientPubKey)
+	seenOffer := make(map[string]struct{}, len(items))
+	var netNewSize int64
+	for _, b := range items {
+		if b.Size == 0 {
+			continue
+		}
+		if _, dup := seenOffer[b.Hash]; dup {
+			continue
+		}
+		seenOffer[b.Hash] = struct{}{}
+		alreadyOwned := false
+		if hasOwnerID {
+			_ = e.DB.QueryRowContext(ctx,
+				"SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_id = ? AND deleted_at IS NULL)",
+				b.Hash, clientID,
+			).Scan(&alreadyOwned)
+		}
+		if !alreadyOwned {
+			netNewSize += b.Size
+		}
+	}
+	if netNewSize > 0 {
+		if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, netNewSize); err != nil {
+			return rpc.UploadPlan{}, err
+		}
+	}
 
 	for i, item := range items {
 		exists := e.HasItem(ctx, item.Hash)
@@ -892,9 +925,11 @@ func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, item
 			plan.NeededIndices = append(plan.NeededIndices, int32(i))
 			e.pendingItems[item.Hash] = item
 		} else {
-			// Record per-client ownership idempotently and keep ref_count exact
-			// (avoids inflating ref_count on client reset and tracks shared dedup owners).
-			_ = recordBlobOwnerExec(ctx, e.DB, item.Hash, clientPubKey)
+			// Record per-client ownership idempotently, keep ref_count exact, and
+			// credit clients.current_storage_size when acquiring/resurrecting ownership.
+			if err := recordBlobOwnerExec(ctx, e.DB, item.Hash, clientPubKey); err != nil {
+				return rpc.UploadPlan{}, err
+			}
 		}
 	}
 
@@ -907,7 +942,6 @@ func (e *Engine) OfferClientItems(ctx context.Context, clientPubKey string, item
 // OfferPeerItems checks which of the offered peer shard pieces this server already
 // hosts for peerPubKey (including read-only Size==0 existence audits via AuditPeerPieces).
 func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []rpc.Metadata) (rpc.UploadPlan, error) {
-	var totalSize int64
 	allSpecial := true
 	for _, b := range items {
 		if b.Size < 0 || uint64(b.Size) > rpc.MaxStreamItemSize {
@@ -916,16 +950,11 @@ func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []
 		if b.Size > 0 && !b.IsSpecial {
 			allSpecial = false
 		}
-		totalSize += b.Size
 	}
 
+	// Verify peer registration & non-blocked/non-rejected status upfront (even for Size==0 audits).
 	if peerPubKey != "" && peerPubKey != "insecure-local-client" {
-		if err := e.checkPeerQuotaWithSpecial(ctx, peerPubKey, totalSize, allSpecial); err != nil {
-			return rpc.UploadPlan{}, err
-		}
-	}
-	if totalSize > 0 {
-		if err := e.CheckGlobalStorageLimit(ctx, totalSize); err != nil {
+		if err := e.checkPeerQuotaWithSpecial(ctx, peerPubKey, 0, allSpecial); err != nil {
 			return rpc.UploadPlan{}, err
 		}
 	}
@@ -939,6 +968,37 @@ func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []
 	defer e.mu.Unlock()
 
 	peerID, _ := e.GetPeerIDByPubKey(ctx, peerPubKey)
+	seenPeerOffer := make(map[string]struct{}, len(items))
+	var netNewPeerSize int64
+	var netNewGlobalSize int64
+	for _, b := range items {
+		if b.Size == 0 {
+			continue
+		}
+		if _, dup := seenPeerOffer[b.Hash]; dup {
+			continue
+		}
+		seenPeerOffer[b.Hash] = struct{}{}
+		var ownedByPeer bool
+		if peerID > 0 {
+			_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)", b.Hash, peerID).Scan(&ownedByPeer)
+		}
+		if !ownedByPeer {
+			netNewPeerSize += b.Size
+			netNewGlobalSize += b.Size
+		}
+	}
+	if netNewPeerSize > 0 && peerPubKey != "" && peerPubKey != "insecure-local-client" {
+		if err := e.checkPeerQuotaWithSpecial(ctx, peerPubKey, netNewPeerSize, allSpecial); err != nil {
+			return rpc.UploadPlan{}, err
+		}
+	}
+	if netNewGlobalSize > 0 {
+		if err := e.CheckGlobalStorageLimit(ctx, netNewGlobalSize); err != nil {
+			return rpc.UploadPlan{}, err
+		}
+	}
+
 	for i, item := range items {
 		if item.Size == 0 {
 			// Read-only peer existence audit (used when a peer reconnects after
@@ -957,14 +1017,25 @@ func (e *Engine) OfferPeerItems(ctx context.Context, peerPubKey string, items []
 		var existsGlobally bool
 		_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ?)", item.Hash).Scan(&existsGlobally)
 		if existsGlobally && peerID > 0 {
-			_, err := e.DB.ExecContext(ctx,
-				`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-				 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
-				item.Hash, item.Size, peerID, item.IsSpecial, item.PieceIndex, item.ParentShardHash, item.SequenceNumber, item.TotalPieces)
-			if err == nil {
-				_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?", item.Size, peerID)
-				exists = true
+			tx, txErr := e.DB.BeginTx(ctx, nil)
+			if txErr == nil {
+				var alreadyOwnedByPeer bool
+				_ = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)", item.Hash, peerID).Scan(&alreadyOwnedByPeer)
+				_, upErr := tx.ExecContext(ctx,
+					`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+					 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
+					item.Hash, item.Size, peerID, item.IsSpecial, item.PieceIndex, item.ParentShardHash, item.SequenceNumber, item.TotalPieces)
+				if upErr == nil && !alreadyOwnedByPeer {
+					_, upErr = tx.ExecContext(ctx,
+						"UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?",
+						item.Size, peerID)
+				}
+				if upErr == nil && tx.Commit() == nil {
+					exists = true
+				} else {
+					_ = tx.Rollback()
+				}
 			}
 		}
 
@@ -1533,13 +1604,38 @@ func (e *Engine) HasItem(ctx context.Context, hash string) bool {
 
 // UploadItems saves the provided items to the blob store (client-server data path).
 func (e *Engine) UploadItems(ctx context.Context, clientPubKey string, items []rpc.ItemData) error {
-	var totalSize int64
-	for _, b := range items {
-		totalSize += int64(len(b.Data))
+	if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, 0); err != nil {
+		return err
 	}
 
-	if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, totalSize); err != nil {
-		return err
+	clientID, hasOwnerID, _ := resolveBlobOwnerID(ctx, e.DB, clientPubKey)
+	seen := make(map[string]struct{}, len(items))
+	var netNewSize int64
+	for _, b := range items {
+		dataLen := int64(len(b.Data))
+		if dataLen == 0 {
+			continue
+		}
+		if _, dup := seen[b.Meta.Hash]; dup {
+			continue
+		}
+		seen[b.Meta.Hash] = struct{}{}
+		alreadyOwned := false
+		if hasOwnerID {
+			_ = e.DB.QueryRowContext(ctx,
+				"SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_id = ? AND deleted_at IS NULL)",
+				b.Meta.Hash, clientID,
+			).Scan(&alreadyOwned)
+		}
+		if !alreadyOwned {
+			netNewSize += dataLen
+		}
+	}
+
+	if netNewSize > 0 {
+		if err := e.AuthorizeAndCheckQuota(ctx, clientPubKey, netNewSize); err != nil {
+			return err
+		}
 	}
 
 	return e.IngestItems(ctx, clientPubKey, items, false)
@@ -1780,10 +1876,6 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 	// writes are closed; any shard awaiting seal launches sealShard immediately.
 	e.finishInFlightShardWritesLocked(touchedShards)
 	writesReleased = true
-
-	if clientPubKey != "" && clientPubKey != "insecure-local-client" {
-		e.DB.ExecContext(ctx, "UPDATE clients SET current_storage_size = current_storage_size + ?, last_seen = CURRENT_TIMESTAMP WHERE public_key = ?", size, clientPubKey)
-	}
 
 	delete(e.pendingItems, hash)
 	return nil
@@ -2262,14 +2354,42 @@ func resolveBlobOwnerID(ctx context.Context, q sqlRowQuerier, clientPubKey strin
 	return id, true, nil
 }
 
+// syncClientStorageSizeExec recomputes clients.current_storage_size directly from
+// active (deleted_at IS NULL) blob_owners rows so quota accounting stays exact across
+// prune (DeleteItems), undelete, and deduplicated re-uploads.
+func syncClientStorageSizeExec(ctx context.Context, exec sqlExecer, clientID int64) error {
+	if clientID <= 0 {
+		return nil
+	}
+	_, err := exec.ExecContext(ctx, `
+		UPDATE clients
+		SET current_storage_size = COALESCE((
+			SELECT SUM(b.size)
+			FROM blob_owners o
+			JOIN blobs b ON b.hash = o.blob_hash
+			WHERE o.client_id = ? AND o.deleted_at IS NULL
+		), 0)
+		WHERE id = ?
+	`, clientID, clientID)
+	return err
+}
+
 // recordBlobOwnerExec idempotently records clientPubKey as an active owner of
-// hash (resurrecting any previously soft-deleted ownership row) and synchronizes
-// blobs.ref_count from active blob_owners (clearing blobs.deleted_at).
+// hash (resurrecting any previously soft-deleted ownership row), synchronizes
+// blobs.ref_count from active blob_owners (clearing blobs.deleted_at), and updates
+// clients.current_storage_size in O(1) whenever ownership is newly acquired or resurrected.
 func recordBlobOwnerExec(ctx context.Context, exec sqlExecer, hash, clientPubKey string) error {
 	clientID, ok, err := resolveBlobOwnerID(ctx, exec, clientPubKey)
 	if err != nil || !ok {
 		return err
 	}
+
+	var wasActive bool
+	_ = exec.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_id = ? AND deleted_at IS NULL)",
+		hash, clientID,
+	).Scan(&wasActive)
+
 	if _, err := exec.ExecContext(ctx, `
 		INSERT INTO blob_owners (blob_hash, client_id, deleted_at)
 		VALUES (?, ?, NULL)
@@ -2277,13 +2397,31 @@ func recordBlobOwnerExec(ctx context.Context, exec sqlExecer, hash, clientPubKey
 	`, hash, clientID); err != nil {
 		return err
 	}
-	_, err = exec.ExecContext(ctx, `
+	if _, err := exec.ExecContext(ctx, `
 		UPDATE blobs
 		SET ref_count = (SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ? AND deleted_at IS NULL),
 		    deleted_at = NULL
 		WHERE hash = ?
-	`, hash, hash)
-	return err
+	`, hash, hash); err != nil {
+		return err
+	}
+
+	if clientID > 0 {
+		if !wasActive {
+			var blobSize int64
+			if err := exec.QueryRowContext(ctx, "SELECT size FROM blobs WHERE hash = ?", hash).Scan(&blobSize); err == nil && blobSize > 0 {
+				if _, err := exec.ExecContext(ctx,
+					"UPDATE clients SET current_storage_size = current_storage_size + ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+					blobSize, clientID,
+				); err != nil {
+					return err
+				}
+			}
+		} else {
+			_, _ = exec.ExecContext(ctx, "UPDATE clients SET last_seen = CURRENT_TIMESTAMP WHERE id = ?", clientID)
+		}
+	}
+	return nil
 }
 
 // DeleteItems soft-deletes clientPubKey's ownership of the specified blobs.
@@ -2321,6 +2459,7 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 		return err
 	}
 
+	deletedAny := false
 	for _, h := range hashes {
 		// Ransomware protection: clients may never delete special recovery blobs
 		// (`special = 1`, i.e., backup.db bundles or server self-backups) via DeleteItems.
@@ -2343,6 +2482,7 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 			// Caller did not actively own this blob; do not touch other clients' or server's blobs.
 			continue
 		}
+		deletedAny = true
 
 		var remaining int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ? AND deleted_at IS NULL", h).Scan(&remaining); err != nil {
@@ -2356,6 +2496,12 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 			if _, err := tx.ExecContext(ctx, "UPDATE blobs SET ref_count = 0, deleted_at = CURRENT_TIMESTAMP WHERE hash = ?", h); err != nil {
 				return err
 			}
+		}
+	}
+
+	if deletedAny && clientID > 0 {
+		if err := syncClientStorageSizeExec(ctx, tx, clientID); err != nil {
+			return err
 		}
 	}
 
@@ -2446,16 +2592,7 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 	}
 
 	if len(hashes) > 0 {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE clients
-			SET current_storage_size = COALESCE((
-				SELECT SUM(b.size)
-				FROM blob_owners o
-				JOIN blobs b ON b.hash = o.blob_hash
-				WHERE o.client_id = ? AND o.deleted_at IS NULL
-			), 0)
-			WHERE id = ?
-		`, clientID, clientID); err != nil {
+		if err := syncClientStorageSizeExec(ctx, tx, int64(clientID)); err != nil {
 			return 0, err
 		}
 	}
@@ -3096,13 +3233,40 @@ func (e *Engine) UploadPeerItems(ctx context.Context, pubKeyHex string, items []
 		incomingSize += dataLen
 	}
 
+	var peerID int64
 	if pubKeyHex != "insecure-local-client" {
-		if err := e.checkPeerQuotaWithSpecial(ctx, pubKeyHex, incomingSize, allSpecial); err != nil {
+		if err := e.DB.QueryRowContext(ctx, "SELECT id FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID); err != nil {
+			return fmt.Errorf("unregistered peer rejected: %w", err)
+		}
+	}
+
+	seenUpload := make(map[string]struct{}, len(items))
+	var netNewPeerSize int64
+	for _, item := range items {
+		dataLen := int64(len(item.Data))
+		if dataLen == 0 {
+			continue
+		}
+		if _, dup := seenUpload[item.Meta.Hash]; dup {
+			continue
+		}
+		seenUpload[item.Meta.Hash] = struct{}{}
+		var owned bool
+		if peerID > 0 {
+			_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)", item.Meta.Hash, peerID).Scan(&owned)
+		}
+		if !owned {
+			netNewPeerSize += dataLen
+		}
+	}
+
+	if pubKeyHex != "insecure-local-client" {
+		if err := e.checkPeerQuotaWithSpecial(ctx, pubKeyHex, netNewPeerSize, allSpecial); err != nil {
 			return err
 		}
 	}
-	if incomingSize > 0 {
-		if err := e.CheckGlobalStorageLimit(ctx, incomingSize); err != nil {
+	if netNewPeerSize > 0 {
+		if err := e.CheckGlobalStorageLimit(ctx, netNewPeerSize); err != nil {
 			return err
 		}
 	}
@@ -3113,7 +3277,11 @@ func (e *Engine) UploadPeerItems(ctx context.Context, pubKeyHex string, items []
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, "INSERT OR IGNORE INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces) VALUES (?, ?, (SELECT id FROM peers WHERE public_key = ?), ?, ?, ?, ?, ?)")
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+		ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1
+	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare insert statement: %w", err)
 	}
@@ -3125,15 +3293,22 @@ func (e *Engine) UploadPeerItems(ctx context.Context, pubKeyHex string, items []
 			return fmt.Errorf("failed to write peer shard %s: %w", item.Meta.Hash, err)
 		}
 
-		// Update DB
-		res, err := stmt.ExecContext(ctx, item.Meta.Hash, len(item.Data), pubKeyHex, item.Meta.IsSpecial, item.Meta.PieceIndex, item.Meta.ParentShardHash, item.Meta.SequenceNumber, item.Meta.TotalPieces)
-		if err != nil {
+		var alreadyOwned bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)",
+			item.Meta.Hash, peerID,
+		).Scan(&alreadyOwned); err != nil {
+			return fmt.Errorf("failed to check existing peer shard %s: %w", item.Meta.Hash, err)
+		}
+
+		if _, err := stmt.ExecContext(ctx, item.Meta.Hash, len(item.Data), peerID, item.Meta.IsSpecial, item.Meta.PieceIndex, item.Meta.ParentShardHash, item.Meta.SequenceNumber, item.Meta.TotalPieces); err != nil {
 			return fmt.Errorf("failed to insert peer shard %s into db: %w", item.Meta.Hash, err)
 		}
 
-		rowsAffected, _ := res.RowsAffected()
-		if rowsAffected > 0 && pubKeyHex != "" && pubKeyHex != "insecure-local-client" {
-			_, err = tx.ExecContext(ctx, "UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE public_key = ?", int64(len(item.Data)), pubKeyHex)
+		if !alreadyOwned && peerID > 0 {
+			_, err = tx.ExecContext(ctx,
+				"UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?",
+				int64(len(item.Data)), peerID)
 			if err != nil {
 				return fmt.Errorf("failed to update peer storage size: %w", err)
 			}
@@ -3347,7 +3522,7 @@ func (e *Engine) ReleasePiece(ctx context.Context, hashBytes []byte, pubKeyHex s
 		return fmt.Errorf("failed to decrement ref_count: %w", err)
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	delRes, err := tx.ExecContext(ctx, `
 		DELETE FROM hosted_shards 
 		WHERE hash = ? AND peer_id = (SELECT id FROM peers WHERE public_key = ?) AND ref_count <= 0
 	`, hashStr, pubKeyHex)
@@ -3355,8 +3530,9 @@ func (e *Engine) ReleasePiece(ctx context.Context, hashBytes []byte, pubKeyHex s
 		return fmt.Errorf("failed to delete hosted shard record: %w", err)
 	}
 
-	// Update peer quota
-	if pubKeyHex != "" && pubKeyHex != "insecure-local-client" {
+	// Only decrement peer storage & active shard count when ref_count reached 0 and the row was deleted.
+	deletedRows, _ := delRes.RowsAffected()
+	if deletedRows > 0 && pubKeyHex != "" && pubKeyHex != "insecure-local-client" {
 		_, err = tx.ExecContext(ctx, "UPDATE peers SET current_storage_size = MAX(0, current_storage_size - ?), current_shards = MAX(0, current_shards - 1) WHERE public_key = ?", size, pubKeyHex)
 		if err != nil {
 			return fmt.Errorf("failed to update peer quota: %w", err)

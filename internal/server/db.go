@@ -326,6 +326,27 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		  AND NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.client_id = clients.id)
 	`)
 
+	// Reconcile any historical client or peer storage accounting drift from active ownership rows.
+	_, _ = db.Exec(`
+		UPDATE clients
+		SET current_storage_size = COALESCE((
+			SELECT SUM(b.size)
+			FROM blob_owners o
+			JOIN blobs b ON b.hash = o.blob_hash
+			WHERE o.client_id = clients.id AND o.deleted_at IS NULL
+		), 0)
+		WHERE EXISTS (SELECT 1 FROM blob_owners o WHERE o.client_id = clients.id)
+	`)
+	_, _ = db.Exec(`
+		UPDATE peers
+		SET current_storage_size = COALESCE((
+				SELECT SUM(hs.size) FROM hosted_shards hs WHERE hs.peer_id = peers.id
+			), 0),
+			current_shards = (
+				SELECT COUNT(*) FROM hosted_shards hs WHERE hs.peer_id = peers.id
+			)
+	`)
+
 	log.Println("Server database initialized successfully")
 	return db, nil
 }

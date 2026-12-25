@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -301,21 +300,24 @@ func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, headerHashHex string
 		return e.IngestItemsStreamed(context.Background(), pubKeyHex, headerHashHex, size, r)
 	}
 
-	// Stream to temporary file (Peer Shards and oversized Client Blobs)
+	// Stream to a unique temporary file (Peer Shards and oversized Client Blobs) so
+	// concurrent streams pushing the same header hash never truncate or delete each other's file.
 	if err := os.MkdirAll(e.SpoolDir, 0755); err != nil {
 		return fmt.Errorf("failed to create spool dir: %w", err)
 	}
-	tmpPath := filepath.Join(e.SpoolDir, fmt.Sprintf("tmp_%s", headerHashHex))
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	f, err := os.CreateTemp(e.SpoolDir, "tmp_*")
 	if err != nil {
 		return fmt.Errorf("failed to create tmp file: %w", err)
 	}
+	tmpPath := f.Name()
 
 	hasher := blake3.New(32, nil)
 	tee := io.TeeReader(s, hasher)
 
 	written, err := io.CopyBuffer(f, io.LimitReader(tee, int64(size)), buf)
-	f.Close()
+	if closeErr := f.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("stream copy failed: %w", err)
@@ -397,18 +399,24 @@ func (e *Engine) finalizePeerShard(callerPubKeyHex, pendingKeyHex, contentHashHe
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx,
+	var alreadyOwned bool
+	if err := tx.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)",
+		contentHashHex, meta.PeerID,
+	).Scan(&alreadyOwned); err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
 		 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
 		contentHashHex, size, meta.PeerID, meta.IsSpecial, meta.PieceIndex, meta.ParentShardHash, meta.SequenceNumber, meta.TotalPieces)
-
 	if err != nil {
 		return err
 	}
 
-	rowsAffected, _ := res.RowsAffected()
-	if rowsAffected > 0 {
+	if !alreadyOwned {
 		_, err = tx.ExecContext(ctx, "UPDATE peers SET current_storage_size = current_storage_size + ?, total_shards = total_shards + 1, current_shards = current_shards + 1 WHERE id = ?", size, meta.PeerID)
 		if err != nil {
 			return err
