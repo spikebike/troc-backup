@@ -24,12 +24,12 @@ type dirFileState struct {
 // nanoseconds), size, and symlink target for each active file in dirPath.
 func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime, COALESCE(v.mtime_ns, -1), v.size, COALESCE(v.symlink_target, '')
+		SELECT f.filename, v.mtime, v.mtime_ns, v.size, v.symlink_target
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
 		WHERE d.full_path = ? AND f.deleted = 0
-		  AND v.id = (SELECT MAX(id) FROM file_versions WHERE file_id = f.id AND COALESCE(deleted, 0) = 0)
+		  AND v.id = (SELECT MAX(id) FROM file_versions WHERE file_id = f.id AND deleted = 0)
 	`
 	rows, err := database.Query(query, dirPath)
 	if err != nil {
@@ -367,7 +367,7 @@ func CheckRestorableFile(db *sql.DB, ctx context.Context, dirPath, fileName stri
 				ORDER BY v2.id DESC
 				LIMIT 1
 			)
-			WHERE d.full_path = ? AND f.filename = ? AND COALESCE(v.deleted, 0) = 0
+			WHERE d.full_path = ? AND f.filename = ? AND v.deleted = 0
 		`, targetBackupID, dirPath, fileName).Scan(&count)
 	} else {
 		err = db.QueryRowContext(ctx, `
@@ -414,7 +414,7 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 				ORDER BY v2.id DESC
 				LIMIT 1
 			)
-			WHERE ` + wherePath + ` AND COALESCE(v.deleted, 0) = 0
+			WHERE ` + wherePath + ` AND v.deleted = 0
 			ORDER BY d.full_path ASC, f.filename ASC
 		`
 		args = append(args, targetBackupID)
@@ -483,7 +483,7 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, COALESCE(hash_plain, ''), mtime, COALESCE(mtime_ns, -1), uid, gid, mode, COALESCE(symlink_target, ''), COALESCE(deleted, 0)
+			SELECT id, size, hash_plain, mtime, mtime_ns, uid, gid, mode, symlink_target, deleted
 			FROM file_versions 
 			WHERE file_id = ? AND backup_id <= ?
 			ORDER BY id DESC 
@@ -491,8 +491,8 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget, &delInt)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT v.id, v.size, COALESCE(v.hash_plain, ''), v.mtime, COALESCE(v.mtime_ns, -1), v.uid, v.gid, v.mode, COALESCE(v.symlink_target, ''),
-			       CASE WHEN f.deleted != 0 OR COALESCE(v.deleted, 0) != 0 THEN 1 ELSE 0 END
+			SELECT v.id, v.size, v.hash_plain, v.mtime, v.mtime_ns, v.uid, v.gid, v.mode, v.symlink_target,
+			       CASE WHEN f.deleted != 0 OR v.deleted != 0 THEN 1 ELSE 0 END
 			FROM file_versions v
 			JOIN files f ON f.id = v.file_id
 			WHERE v.file_id = ? 
@@ -520,7 +520,7 @@ type FileChunkRef struct {
 // for a file version.
 func GetFileChunks(db *sql.DB, ctx context.Context, versionID int64) ([]FileChunkRef, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT hash_encrypted, COALESCE(compressed, 1)
+		SELECT hash_encrypted, compressed
 		FROM file_blobs
 		WHERE version_id = ?
 		ORDER BY sequence ASC
@@ -582,7 +582,7 @@ type VersionHistoryRow struct {
 // GetFileVersionHistory fetches all versions of a file.
 func GetFileVersionHistory(db *sql.DB, ctx context.Context, fileID int64) ([]VersionHistoryRow, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT v.id, v.backup_id, b.start_time, v.size, v.hash_plain, COALESCE(v.deleted, 0)
+		SELECT v.id, v.backup_id, b.start_time, v.size, v.hash_plain, v.deleted
 		FROM file_versions v
 		JOIN backups b ON v.backup_id = b.id
 		WHERE v.file_id = ?
@@ -627,8 +627,8 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 			SELECT d.full_path, f.filename, vs.backup_id,
 			       COALESCE(vc_last.size, vs.size),
 			       COALESCE(vc_last.mtime, vs.mtime),
-			       COALESCE(vs.deleted, 0),
-			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.backup_id <= ? AND COALESCE(vc.deleted, 0) = 0) AS ver_cnt,
+			       vs.deleted,
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.backup_id <= ? AND vc.deleted = 0) AS ver_cnt,
 			       COALESCE(vc_last.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
@@ -640,7 +640,7 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 			)
 			LEFT JOIN file_versions vc_last ON vc_last.id = (
 				SELECT v3.id FROM file_versions v3
-				WHERE v3.file_id = f.id AND v3.backup_id <= ? AND COALESCE(v3.deleted, 0) = 0
+				WHERE v3.file_id = f.id AND v3.backup_id <= ? AND v3.deleted = 0
 				ORDER BY v3.id DESC
 				LIMIT 1
 			)
@@ -648,18 +648,18 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 		`
 		args = append(args, targetBackupID, targetBackupID, targetBackupID)
 		if !includeDeleted {
-			query += " AND COALESCE(vs.deleted, 0) = 0"
+			query += " AND vs.deleted = 0"
 		}
 	} else {
 		query = `
 			SELECT d.full_path, f.filename, v.backup_id, v.size, v.mtime, f.deleted,
-			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND COALESCE(vc.deleted, 0) = 0) AS ver_cnt,
-			       COALESCE(v.symlink_target, '')
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.deleted = 0) AS ver_cnt,
+			       v.symlink_target
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
 				SELECT v2.id FROM file_versions v2
-				WHERE v2.file_id = f.id AND COALESCE(v2.deleted, 0) = 0
+				WHERE v2.file_id = f.id AND v2.deleted = 0
 				ORDER BY v2.id DESC
 				LIMIT 1
 			)
@@ -720,7 +720,7 @@ func QueryHistoricalChurn(db *sql.DB, ctx context.Context, pathPrefix string, da
 		limit = 15
 	}
 
-	whereClauses := []string{"COALESCE(v.deleted, 0) = 0"}
+	whereClauses := []string{"v.deleted = 0"}
 	var baseArgs []any
 
 	if days > 0 {

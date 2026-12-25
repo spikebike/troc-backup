@@ -151,21 +151,5 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 		_ = os.Chmod(dbPath+"-shm", 0600)
 	}
 
-	// Migrations for existing databases
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN uid INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN gid INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mode INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN symlink_target TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE file_blobs ADD COLUMN compressed INTEGER NOT NULL DEFAULT 1")
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT -1")
-	_, _ = db.Exec("ALTER TABLE files ADD COLUMN deleted_at DATETIME")
-	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT 0")
-	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
-	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
-	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")
-	// local_blobs was a write-only plain->encrypted cache that nothing ever read;
-	// drop it from existing databases to shrink backup.db.
-	_, _ = db.Exec("DROP TABLE IF EXISTS local_blobs")
-
 	return db, nil
 }

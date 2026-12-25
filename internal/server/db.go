@@ -84,9 +84,12 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
 	);
 
+	CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_id);
+
 	CREATE TABLE IF NOT EXISTS blob_locations (
 		blob_hash TEXT NOT NULL,
 		shard_id INTEGER NOT NULL,
+		piece_index INTEGER NOT NULL DEFAULT 0,
 		offset INTEGER NOT NULL,
 		length INTEGER NOT NULL,
 		sequence INTEGER NOT NULL,
@@ -104,14 +107,28 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		status TEXT NOT NULL DEFAULT 'untrusted',
 		first_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
 		last_seen DATETIME, -- Nullable to distinguish from 'never seen'
+		offline_since DATETIME,
 		max_storage_size INTEGER NOT NULL DEFAULT 0,
 		current_storage_size INTEGER NOT NULL DEFAULT 0,
 		outbound_storage_size INTEGER NOT NULL DEFAULT 0,
+		inbound_bytes INTEGER NOT NULL DEFAULT 0,
+		outbound_bytes INTEGER NOT NULL DEFAULT 0,
 		contact_info TEXT NOT NULL DEFAULT '',
 		total_shards INTEGER NOT NULL DEFAULT 0,
 		current_shards INTEGER NOT NULL DEFAULT 0,
 		is_manual INTEGER NOT NULL DEFAULT 0, -- 1 if explicitly added by user
 		source TEXT NOT NULL DEFAULT 'manual', -- 'manual' or 'dht'
+		adoption_status TEXT NOT NULL DEFAULT 'none',
+		adoption_start_at DATETIME,
+		adoption_stage INTEGER NOT NULL DEFAULT 0,
+		adoption_total_stages INTEGER NOT NULL DEFAULT 3,
+		adoption_next_check_at DATETIME,
+		trust_tier INTEGER NOT NULL DEFAULT 0,
+		trusted_since DATETIME,
+		challenge_pass_streak INTEGER NOT NULL DEFAULT 0,
+		challenge_pass_count INTEGER NOT NULL DEFAULT 0,
+		challenge_fail_count INTEGER NOT NULL DEFAULT 0,
+		last_challenge_pass_at DATETIME,
 		rtt_ms REAL NOT NULL DEFAULT 0,
 		rejection_reason TEXT NOT NULL DEFAULT '',
 		available_storage_bytes INTEGER NOT NULL DEFAULT 0
@@ -229,162 +246,6 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		_ = os.Chmod(dbPath+"-wal", 0600)
 		_ = os.Chmod(dbPath+"-shm", 0600)
 	}
-
-	// Migrate hosted_shards to composite primary key and/or add ref_count if needed
-	var hasRefCount int
-	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('hosted_shards') WHERE name = 'ref_count'").Scan(&hasRefCount)
-	var pkCount int
-	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('hosted_shards') WHERE pk > 0").Scan(&pkCount)
-
-	if pkCount == 1 || hasRefCount == 0 {
-		log.Println("Migrating hosted_shards schema (Composite PK + RefCount)...")
-		migrationQuery := `
-			CREATE TABLE hosted_shards_new (
-				hash TEXT NOT NULL,
-				size INTEGER NOT NULL,
-				peer_id INTEGER NOT NULL DEFAULT 0,
-				is_special INTEGER NOT NULL DEFAULT 0,
-				piece_index INTEGER NOT NULL DEFAULT 0,
-				parent_shard_hash TEXT NOT NULL DEFAULT '',
-				sequence INTEGER NOT NULL DEFAULT 0,
-				total_pieces INTEGER NOT NULL DEFAULT 0,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				ref_count INTEGER NOT NULL DEFAULT 1,
-				PRIMARY KEY (hash, peer_id)
-			);
-			INSERT INTO hosted_shards_new (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, created_at)
-			SELECT hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, created_at FROM hosted_shards;
-			DROP TABLE hosted_shards;
-			ALTER TABLE hosted_shards_new RENAME TO hosted_shards;
-			CREATE INDEX IF NOT EXISTS idx_hosted_shards_special ON hosted_shards(peer_id, is_special);
-		`
-		if _, err := db.Exec(migrationQuery); err != nil {
-			log.Printf("Migration failed: %v", err)
-		} else {
-			log.Println("Migration successful.")
-		}
-	}
-
-	// Migrate legacy blob_owners (client_public_key TEXT -> client_id INTEGER) to avoid
-	// storing 240-char P-384 hex keys twice per chunk (composite PK + secondary index).
-	var hasLegacyOwnerPK int
-	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('blob_owners') WHERE name = 'client_public_key'").Scan(&hasLegacyOwnerPK)
-	if hasLegacyOwnerPK > 0 {
-		log.Println("Migrating blob_owners schema (client_public_key -> client_id)...")
-		_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
-		ownerMig := `
-			CREATE TABLE blob_owners_new (
-				blob_hash TEXT NOT NULL,
-				client_id INTEGER NOT NULL,
-				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-				deleted_at DATETIME,
-				PRIMARY KEY (blob_hash, client_id),
-				FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
-			);
-			INSERT OR IGNORE INTO blob_owners_new (blob_hash, client_id, created_at, deleted_at)
-			SELECT bo.blob_hash,
-			       CASE
-			           WHEN bo.client_public_key = 'system-self-backup' THEN 0
-			           WHEN bo.client_public_key = 'insecure-local-client' THEN -1
-			           ELSE c.id
-			       END,
-			       bo.created_at,
-			       bo.deleted_at
-			FROM blob_owners bo
-			LEFT JOIN clients c ON c.public_key = bo.client_public_key
-			WHERE bo.client_public_key IN ('system-self-backup', 'insecure-local-client') OR c.id IS NOT NULL;
-			DROP TABLE blob_owners;
-			ALTER TABLE blob_owners_new RENAME TO blob_owners;
-			CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_id);
-		`
-		if _, err := db.Exec(ownerMig); err != nil {
-			log.Printf("blob_owners migration failed: %v", err)
-		} else {
-			log.Println("blob_owners migration successful.")
-		}
-	}
-
-	// Ensure index exists after any legacy blob_owners migration completes.
-	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_id)")
-
-	// Ensure columns exist for legacy databases.
-	_, _ = db.Exec("ALTER TABLE blob_locations ADD COLUMN piece_index INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN status TEXT NOT NULL DEFAULT 'untrusted'")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN outbound_storage_size INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN inbound_bytes INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN outbound_bytes INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN first_seen DATETIME DEFAULT CURRENT_TIMESTAMP")
-	_, _ = db.Exec("ALTER TABLE piece_challenges ADD COLUMN piece_hash TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN contact_info TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN total_shards INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN current_shards INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_status TEXT NOT NULL DEFAULT 'none'")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_start_at DATETIME")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_stage INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_total_stages INTEGER NOT NULL DEFAULT 3")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_next_check_at DATETIME")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trust_tier INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trusted_since DATETIME")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_pass_streak INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_pass_count INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_fail_count INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN last_challenge_pass_at DATETIME")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN offline_since DATETIME")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rtt_ms REAL NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rejection_reason TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN available_storage_bytes INTEGER NOT NULL DEFAULT 0")
-	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
-	_, _ = db.Exec("ALTER TABLE outbound_pieces ADD COLUMN piece_hash TEXT NOT NULL DEFAULT ''")
-	_, _ = db.Exec(`
-		UPDATE outbound_pieces
-		SET piece_hash = COALESCE((
-			SELECT pc.piece_hash FROM piece_challenges pc
-			WHERE pc.shard_id = outbound_pieces.shard_id
-			  AND pc.piece_index = outbound_pieces.piece_index
-			  AND pc.peer_id = outbound_pieces.peer_id
-			LIMIT 1
-		), '')
-		WHERE piece_hash = '' OR piece_hash IS NULL
-	`)
-	_, _ = db.Exec("UPDATE peers SET source = 'manual' WHERE is_manual = 1")
-	_, _ = db.Exec("UPDATE peers SET source = 'dht' WHERE is_manual = 0 AND last_seen IS NOT NULL")
-	
-	// Phase 7 migration: Remove isolated adoption tracking hashes from hosted_shards cleanly.
-	_, _ = db.Exec("DELETE FROM hosted_shards WHERE is_special = 2")
-
-	// Clean up any P2P swarm peers previously polluted into clients as 'pending' on RPC connect.
-	_, _ = db.Exec(`
-		DELETE FROM clients
-		WHERE status = 'pending'
-		  AND current_storage_size = 0
-		  AND public_key IN (SELECT public_key FROM peers)
-		  AND NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.client_id = clients.id)
-	`)
-
-	// Reconcile any historical client or peer storage accounting drift from active ownership rows.
-	_, _ = db.Exec(`
-		UPDATE clients
-		SET current_storage_size = COALESCE((
-			SELECT SUM(b.size)
-			FROM blob_owners o
-			JOIN blobs b ON b.hash = o.blob_hash
-			WHERE o.client_id = clients.id AND o.deleted_at IS NULL
-		), 0)
-		WHERE EXISTS (SELECT 1 FROM blob_owners o WHERE o.client_id = clients.id)
-	`)
-	_, _ = db.Exec(`
-		UPDATE peers
-		SET current_storage_size = COALESCE((
-				SELECT SUM(hs.size) FROM hosted_shards hs WHERE hs.peer_id = peers.id
-			), 0),
-			current_shards = (
-				SELECT COUNT(*) FROM hosted_shards hs WHERE hs.peer_id = peers.id
-			)
-	`)
 
 	log.Println("Server database initialized successfully")
 	return db, nil
