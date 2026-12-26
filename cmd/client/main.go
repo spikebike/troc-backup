@@ -1139,9 +1139,10 @@ func main() {
 	if isRestoreCmd {
 		restoreCmd := flag.NewFlagSet("restore", flag.ExitOnError)
 		backupIDPtr := restoreCmd.Int64("b", 0, "Specify a backup ID to restore from (defaults to newest)")
+		preserveSuidPtr := restoreCmd.Bool("preserve-suid", false, "Restore setuid/setgid bits on regular files when running as non-root (root restores preserve them automatically when chown succeeds)")
 		parsedArgs, _ := parseSubcommandFlags(restoreCmd, args[1:])
 		if len(parsedArgs) < 1 {
-			log.Fatalf("Usage: client restore [-b backup_id] <file or dir> [destination_dir]")
+			log.Fatalf("Usage: client restore [-b backup_id] [--preserve-suid] <file or dir> [destination_dir]")
 		}
 
 		target := parsedArgs[0]
@@ -1156,6 +1157,7 @@ func main() {
 		}
 
 		restorer := client.NewRestorer(database, rpcClient, dataKey, restoreDir, verbose)
+		restorer.SetPreserveSetuid(*preserveSuidPtr)
 		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
 			restorer.SetMaxChunkBytes(uint64(cfg.Crypto.BlockSizeBytes))
 		}

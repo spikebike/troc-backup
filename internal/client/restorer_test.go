@@ -1407,3 +1407,147 @@ func TestHardlinkBackupReadDedupSingleDownloadAndRestore(t *testing.T) {
 		t.Fatalf("single-file restored content mismatch (err=%v)", err)
 	}
 }
+
+func TestSpecialPermissionBitsSetuidSetgidStickyAndChownGuard(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stickyDir := filepath.Join(srcDir, "sticky_1777")
+	setgidDir := filepath.Join(srcDir, "setgid_2770")
+	for _, d := range []string{stickyDir, setgidDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.Chmod(stickyDir, os.ModeSticky|0777); err != nil {
+		t.Fatalf("chmod stickyDir: %v", err)
+	}
+	if err := os.Chmod(setgidDir, os.ModeSetgid|0770); err != nil {
+		t.Fatalf("chmod setgidDir: %v", err)
+	}
+
+	writeSpecial := func(name string, mode os.FileMode) string {
+		t.Helper()
+		p := filepath.Join(srcDir, name)
+		if err := os.WriteFile(p, []byte("payload-"+name), 0600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatalf("chmod %s (%v): %v", name, mode, err)
+		}
+		tFixed := time.Unix(1700050000, 123456789)
+		if err := os.Chtimes(p, tFixed, tFixed); err != nil {
+			t.Fatalf("chtimes %s: %v", name, err)
+		}
+		return p
+	}
+
+	writeSpecial("sticky_1755.bin", os.ModeSticky|0755)
+	writeSpecial("suid_4755.bin", os.ModeSetuid|0755)
+	writeSpecial("sgid_2750.bin", os.ModeSetgid|0750)
+	writeSpecial("suid_sgid_6755.bin", os.ModeSetuid|os.ModeSetgid|0755)
+	chmodOnlyFile := writeSpecial("chmod_only.bin", 0755)
+
+	key := bytes.Repeat([]byte{0x3E}, 32)
+	database, err := clientdb.InitClientDB(filepath.Join(tmp, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+	rpc := newMemBlobRPC()
+
+	// Backup #1: baseline snapshot.
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 1, true)
+
+	// Verify 12-bit POSIX modes are stored directly as portable octal masks in backup.db.
+	var storedSuidMode uint32
+	if err := database.QueryRow(`
+		SELECT v.mode FROM file_versions v
+		JOIN files f ON f.id = v.file_id
+		WHERE f.filename = 'suid_4755.bin'
+	`).Scan(&storedSuidMode); err != nil {
+		t.Fatalf("query suid_4755.bin mode: %v", err)
+	}
+	if storedSuidMode != 0o4755 {
+		t.Fatalf("expected stored 12-bit POSIX mode 04755, got %04o", storedSuidMode)
+	}
+
+	// Backup #2: change ONLY permission bits via chmod (mtime and size unchanged!)
+	// to verify incremental Crawler detects mode/special-bit changes.
+	if err := os.Chmod(chmodOnlyFile, os.ModeSetuid|0755); err != nil {
+		t.Fatalf("chmod chmod_only.bin 04755: %v", err)
+	}
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 2, true)
+
+	assertMode := func(label, path string, want uint32) {
+		t.Helper()
+		fi, err := os.Lstat(path)
+		if err != nil {
+			t.Fatalf("%s: lstat %s: %v", label, path, err)
+		}
+		_, _, got := extractOwnerAndMode(fi)
+		if got != want {
+			t.Fatalf("%s: %s mode = %04o, want %04o", label, filepath.Base(path), got, want)
+		}
+	}
+
+	// 1. Default restore (PreserveSetuid=false):
+	//    - Sticky dir (01777), setgid dir (02770), and sticky file (01755) are preserved.
+	//    - Regular-file setuid/setgid bits are stripped when running as non-root.
+	outDefault := filepath.Join(tmp, "out_default")
+	if err := NewRestorer(database, rpc, key, outDefault, false).Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore default: %v", err)
+	}
+	assertMode("default", filepath.Join(outDefault, "sticky_1777"), 0o1777)
+	assertMode("default", filepath.Join(outDefault, "setgid_2770"), 0o2770)
+	assertMode("default", filepath.Join(outDefault, "sticky_1755.bin"), 0o1755)
+	if os.Geteuid() != 0 {
+		assertMode("default-nonroot", filepath.Join(outDefault, "suid_4755.bin"), 0o0755)
+		assertMode("default-nonroot", filepath.Join(outDefault, "sgid_2750.bin"), 0o0750)
+		assertMode("default-nonroot", filepath.Join(outDefault, "suid_sgid_6755.bin"), 0o0755)
+		assertMode("default-nonroot", filepath.Join(outDefault, "chmod_only.bin"), 0o0755)
+	}
+
+	// 2. Opt-in PreserveSetuid=true (--preserve-suid) restores full 12-bit modes when ownership matches,
+	//    and point-in-time Backup #1 restore gives chmod_only.bin its pre-chmod 0755 mode.
+	outPreserve := filepath.Join(tmp, "out_preserve_v2")
+	rPreserve := NewRestorer(database, rpc, key, outPreserve, false)
+	rPreserve.SetPreserveSetuid(true)
+	if err := rPreserve.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore preserve-suid v2: %v", err)
+	}
+	assertMode("preserve-v2", filepath.Join(outPreserve, "sticky_1777"), 0o1777)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "setgid_2770"), 0o2770)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "sticky_1755.bin"), 0o1755)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "suid_4755.bin"), 0o4755)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "sgid_2750.bin"), 0o2750)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "suid_sgid_6755.bin"), 0o6755)
+	assertMode("preserve-v2", filepath.Join(outPreserve, "chmod_only.bin"), 0o4755)
+
+	outPreserveV1 := filepath.Join(tmp, "out_preserve_v1")
+	rPreserveV1 := NewRestorer(database, rpc, key, outPreserveV1, false)
+	rPreserveV1.SetPreserveSetuid(true)
+	if err := rPreserveV1.Restore(ctx, srcDir, 1); err != nil {
+		t.Fatalf("Restore preserve-suid v1: %v", err)
+	}
+	assertMode("preserve-v1", filepath.Join(outPreserveV1, "chmod_only.bin"), 0o0755)
+
+	// 3. Chown failure guard: if recorded UID cannot be applied by Chown, setuid/setgid MUST
+	//    still be stripped even when PreserveSetuid=true.
+	if os.Geteuid() != 0 {
+		foreignUID := os.Geteuid() + 42424
+		if _, err := database.Exec(`
+			UPDATE file_versions SET uid = ?
+			WHERE file_id = (SELECT id FROM files WHERE filename = 'suid_4755.bin')
+		`, foreignUID); err != nil {
+			t.Fatalf("update foreign uid: %v", err)
+		}
+		outForeign := filepath.Join(tmp, "out_foreign_uid")
+		rForeign := NewRestorer(database, rpc, key, outForeign, false)
+		rForeign.SetPreserveSetuid(true)
+		if err := rForeign.RestoreFile(ctx, filepath.Join(srcDir, "suid_4755.bin"), 0, srcDir); err != nil {
+			t.Fatalf("RestoreFile foreign uid: %v", err)
+		}
+		assertMode("foreign-uid-guard", filepath.Join(outForeign, "suid_4755.bin"), 0o0755)
+	}
+}

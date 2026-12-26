@@ -17,16 +17,17 @@ type dirFileState struct {
 	Mtime         int64
 	MtimeNs       int64
 	Size          int64
+	Mode          uint32
 	SymlinkTarget string
 	Dev           uint64
 	Inode         uint64
 }
 
 // getDirectoryFileStates fetches the latest modification time (including sub-second
-// nanoseconds), size, symlink target, and (dev, inode) identity for each active file in dirPath.
+// nanoseconds), size, mode, symlink target, and (dev, inode) identity for each active file in dirPath.
 func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime, v.mtime_ns, v.size, v.symlink_target, v.dev, v.inode
+		SELECT f.filename, v.mtime, v.mtime_ns, v.size, v.mode, v.symlink_target, v.dev, v.inode
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
@@ -44,7 +45,7 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 		var name string
 		var st dirFileState
 		var devI64, inoI64 int64
-		if err := rows.Scan(&name, &st.Mtime, &st.MtimeNs, &st.Size, &st.SymlinkTarget, &devI64, &inoI64); err == nil {
+		if err := rows.Scan(&name, &st.Mtime, &st.MtimeNs, &st.Size, &st.Mode, &st.SymlinkTarget, &devI64, &inoI64); err == nil {
 			st.Dev = uint64(devI64)
 			st.Inode = uint64(inoI64)
 			dbFiles[name] = st

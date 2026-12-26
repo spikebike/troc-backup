@@ -755,12 +755,32 @@ func openRegularNoFollow(fullPath string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-func extractOwnerAndPerm(info os.FileInfo) (uid, gid uint32, perm os.FileMode) {
+const (
+	posixModePerm   uint32 = 0o0777
+	posixModeSticky uint32 = 0o1000
+	posixModeSetgid uint32 = 0o2000
+	posixModeSetuid uint32 = 0o4000
+	posixModeMask12 uint32 = 0o7777
+)
+
+// extractOwnerAndMode extracts uid, gid, and the full 12-bit POSIX permission
+// mask (07777: rwx + setuid 04000 + setgid 02000 + sticky 01000).
+func extractOwnerAndMode(info os.FileInfo) (uid, gid, mode uint32) {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		uid = stat.Uid
-		gid = stat.Gid
+		return stat.Uid, stat.Gid, uint32(stat.Mode) & posixModeMask12
 	}
-	return uid, gid, info.Mode().Perm()
+	fm := info.Mode()
+	mode = uint32(fm.Perm())
+	if fm&os.ModeSticky != 0 {
+		mode |= posixModeSticky
+	}
+	if fm&os.ModeSetgid != 0 {
+		mode |= posixModeSetgid
+	}
+	if fm&os.ModeSetuid != 0 {
+		mode |= posixModeSetuid
+	}
+	return 0, 0, mode
 }
 
 func extractDevInoNlink(info os.FileInfo) (dev, ino, nlink uint64) {
@@ -775,7 +795,7 @@ func (p *CryptoPool) archiveSymlink(job FileJob, fullPath string, info os.FileIn
 	if err != nil {
 		return fmt.Errorf("readlink error: %w", err)
 	}
-	fileUID, fileGID, fileMode := extractOwnerAndPerm(info)
+	fileUID, fileGID, fileMode := extractOwnerAndMode(info)
 	dev, ino, _ := extractDevInoNlink(info)
 	targetSize := int64(len(target))
 	p.ArchiveChan <- FileArchive{
@@ -788,7 +808,7 @@ func (p *CryptoPool) archiveSymlink(job FileJob, fullPath string, info os.FileIn
 		Size:          targetSize,
 		UID:           fileUID,
 		GID:           fileGID,
-		Mode:          uint32(fileMode),
+		Mode:          fileMode,
 		Dev:           dev,
 		Inode:         ino,
 		PlainHash:     hex.EncodeToString(crypto.Hash([]byte(target))),
@@ -887,7 +907,7 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 		}
 	}()
 
-	fileUID, fileGID, fileMode := extractOwnerAndPerm(openInfo)
+	fileUID, fileGID, fileMode := extractOwnerAndMode(openInfo)
 	dev, ino, nlink := extractDevInoNlink(openInfo)
 	preMtime := openInfo.ModTime().Unix()
 	preMtimeNs := int64(openInfo.ModTime().Nanosecond())
@@ -903,7 +923,7 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 		Size:     preSize,
 		UID:      fileUID,
 		GID:      fileGID,
-		Mode:     uint32(fileMode),
+		Mode:     fileMode,
 		Dev:      dev,
 		Inode:    ino,
 		Chunks:   []ChunkArchive{},
@@ -943,7 +963,7 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 			if err != nil {
 				return FileArchive{}, 0, false, err
 			}
-			fileUID, fileGID, fileMode = extractOwnerAndPerm(openInfo)
+			fileUID, fileGID, fileMode = extractOwnerAndMode(openInfo)
 			dev, ino, _ = extractDevInoNlink(openInfo)
 			preMtime = openInfo.ModTime().Unix()
 			preMtimeNs = int64(openInfo.ModTime().Nanosecond())
@@ -953,7 +973,7 @@ func (p *CryptoPool) readAndEncryptRegularFile(job FileJob, fullPath string, att
 			archive.Size = preSize
 			archive.UID = fileUID
 			archive.GID = fileGID
-			archive.Mode = uint32(fileMode)
+			archive.Mode = fileMode
 			archive.Dev = dev
 			archive.Inode = ino
 			hlEntry = nil

@@ -469,8 +469,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	// or changed since the previous backup; dry-run passes DBJobChan == nil so no
 	// SQLite writes occur.
 	if c.DBJobChan != nil && c.CurrentBackupID > 0 && c.DB != nil {
-		dirUID, dirGID, dirPerm := extractOwnerAndPerm(dirInfo)
-		dirMode := uint32(dirPerm)
+		dirUID, dirGID, dirMode := extractOwnerAndMode(dirInfo)
 		dirMtime := dirInfo.ModTime().Unix()
 		dirMtimeNs := int64(dirInfo.ModTime().Nanosecond())
 		dbDirSt, metaErr := getDirectoryMetaState(c.DB, cleanDir)
@@ -521,6 +520,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		fsMtime := info.ModTime().Unix()
 		fsMtimeNs := int64(info.ModTime().Nanosecond())
 		fsSize := info.Size()
+		_, _, fsMode := extractOwnerAndMode(info)
 		fsDev, fsIno, _ := extractDevInoNlink(info)
 		isSymlink := info.Mode()&os.ModeSymlink != 0
 
@@ -535,6 +535,9 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 				changed = true
 			} else if dbState.Inode != 0 && fsIno != 0 && (fsDev != dbState.Dev || fsIno != dbState.Inode) {
 				// Underlying inode changed (e.g. broken hardlink or atomic temp-file rename with preserved mtime/size)
+				changed = true
+			} else if !isSymlink && dbState.Mode != 0 && fsMode != dbState.Mode {
+				// File permissions or special bits (setuid/setgid/sticky) changed via chmod
 				changed = true
 			} else if isSymlink {
 				if target, rlErr := os.Readlink(filepath.Join(cleanDir, name)); rlErr == nil && target != dbState.SymlinkTarget {

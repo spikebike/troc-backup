@@ -46,17 +46,26 @@ const (
 
 // Restorer handles downloading and decrypting files from the backup server.
 type Restorer struct {
-	DB            *sql.DB
-	RPCClient     RPCClient
-	Key           []byte
-	OutputDir     string
-	Verbose       bool
-	NumWorkers    int    // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
-	MaxChunkBytes uint64 // Per-chunk decompression cap (0 defaults to DefaultMaxDecompressedChunkBytes)
+	DB             *sql.DB
+	RPCClient      RPCClient
+	Key            []byte
+	OutputDir      string
+	Verbose        bool
+	NumWorkers     int    // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
+	MaxChunkBytes  uint64 // Per-chunk decompression cap (0 defaults to DefaultMaxDecompressedChunkBytes)
+	PreserveSetuid bool   // Allow restoring file setuid/setgid bits as non-root when ownership matches
 
 	encOnce   sync.Once
 	encryptor *crypto.ChunkEncryptor
 	pathMu    sync.Mutex // Serializes symlink-parent validation + file/symlink creation
+}
+
+// SetPreserveSetuid controls whether non-root restores preserve setuid/setgid bits
+// on regular files when target ownership matches (root restores always preserve them
+// after Chown succeeds; sticky and directory setgid bits are always preserved when
+// ownership matches).
+func (r *Restorer) SetPreserveSetuid(preserve bool) {
+	r.PreserveSetuid = preserve
 }
 
 // SetWorkers configures the number of concurrent file workers used by Restore.
@@ -1027,19 +1036,54 @@ func (r *Restorer) writeEmptyFile(outPath string) error {
 	return f.Close()
 }
 
-// applyMetadata restores the original file permissions, ownership, and modification time.
-func (r *Restorer) applyMetadata(path string, mtime int64, mtimeNs int64, uid, gid int, mode uint32) {
-	if mode != 0 {
-		if err := os.Chmod(path, os.FileMode(mode)); err != nil {
-			log.Printf("Warning: failed to set permissions on %s: %v", path, err)
-		}
+// posixModeToFileMode translates a stored 12-bit POSIX mode (07777: rwx +
+// S_ISUID 04000 + S_ISGID 02000 + S_ISVTX 01000) into Go's os.FileMode flags.
+func posixModeToFileMode(mode uint32) os.FileMode {
+	fm := os.FileMode(mode & posixModePerm)
+	if mode&posixModeSticky != 0 || os.FileMode(mode)&os.ModeSticky != 0 {
+		fm |= os.ModeSticky
 	}
+	if mode&posixModeSetgid != 0 || os.FileMode(mode)&os.ModeSetgid != 0 {
+		fm |= os.ModeSetgid
+	}
+	if mode&posixModeSetuid != 0 || os.FileMode(mode)&os.ModeSetuid != 0 {
+		fm |= os.ModeSetuid
+	}
+	return fm
+}
 
-	if uid != 0 || gid != 0 {
+// applyOwnership attempts to set (uid, gid) on path and reports whether the path
+// now carries the recorded target ownership. Callers MUST NOT apply setuid/setgid
+// bits when applyOwnership returns false.
+func (r *Restorer) applyOwnership(path string, uid, gid int) bool {
+	if os.Geteuid() == 0 {
 		if err := os.Chown(path, uid, gid); err != nil {
 			log.Printf("Warning: failed to set ownership on %s: %v", path, err)
+			return false
 		}
+		return true
 	}
+	if uid == 0 && gid == 0 {
+		return false
+	}
+	if err := os.Chown(path, uid, gid); err != nil {
+		log.Printf("Warning: failed to set ownership on %s: %v", path, err)
+		return false
+	}
+	return true
+}
+
+// applyMetadata restores file ownership, nanosecond modification time, and
+// permissions in safe order (Chown -> Chtimes -> Chmod, since POSIX chown clears
+// setuid/setgid bits). Regular-file setuid/setgid bits are applied only when
+// ownership was established AND either running as root or PreserveSetuid is enabled.
+func (r *Restorer) applyMetadata(path string, mtime int64, mtimeNs int64, uid, gid int, mode uint32) {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+
+	chownOK := r.applyOwnership(path, uid, gid)
 
 	if mtime != 0 {
 		var ns int64
@@ -1051,23 +1095,31 @@ func (r *Restorer) applyMetadata(path string, mtime int64, mtimeNs int64, uid, g
 			log.Printf("Warning: failed to set mtime on %s: %v", path, err)
 		}
 	}
+
+	if mode != 0 {
+		fm := posixModeToFileMode(mode)
+		if fm&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			if !chownOK || (os.Geteuid() != 0 && !r.PreserveSetuid) {
+				fm &^= os.ModeSetuid | os.ModeSetgid
+			}
+		}
+		if err := os.Chmod(path, fm); err != nil {
+			log.Printf("Warning: failed to set permissions on %s: %v", path, err)
+		}
+	}
 }
 
 // applyDirectoryMetadata restores ownership, nanosecond modification time, and
 // permissions on a restored directory (verifying via Lstat that path is still a
 // real directory and applying Chmod last so read-only 0500/0400 modes never block
-// Chtimes or Chown).
+// Chtimes or Chown, while preserving sticky 01000 and directory setgid 02000).
 func (r *Restorer) applyDirectoryMetadata(path string, meta RestorableDirMeta) {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.IsDir() {
 		return
 	}
 
-	if meta.UID != 0 || meta.GID != 0 {
-		if err := os.Chown(path, meta.UID, meta.GID); err != nil {
-			log.Printf("Warning: failed to set ownership on directory %s: %v", path, err)
-		}
-	}
+	chownOK := r.applyOwnership(path, meta.UID, meta.GID)
 
 	if meta.Mtime != 0 {
 		var ns int64
@@ -1081,7 +1133,15 @@ func (r *Restorer) applyDirectoryMetadata(path string, meta RestorableDirMeta) {
 	}
 
 	if meta.Mode != 0 {
-		if err := os.Chmod(path, os.FileMode(meta.Mode)); err != nil {
+		fm := posixModeToFileMode(meta.Mode)
+		if !chownOK {
+			fm &^= os.ModeSetuid | os.ModeSetgid
+		} else if os.Geteuid() != 0 && !r.PreserveSetuid {
+			// Preserve directory setgid (02000, shared group folders) and sticky (01000)
+			// when ownership matches, while stripping non-standard directory setuid.
+			fm &^= os.ModeSetuid
+		}
+		if err := os.Chmod(path, fm); err != nil {
 			log.Printf("Warning: failed to set permissions on directory %s: %v", path, err)
 		}
 	}
