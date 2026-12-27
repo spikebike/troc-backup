@@ -288,6 +288,7 @@ func main() {
 	isStatusCmd := (command == "status")
 	isLsCmd := (command == "ls")
 	isDiffCmd := (command == "diff")
+	isCheckCmd := (command == "check")
 	isVerifyCmd := (command == "verify")
 	isRestoreCmd := (command == "restore")
 	isHistoryCmd := (command == "history")
@@ -369,8 +370,40 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isCheckCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, check, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	}
+
+	var checkBackupID int64
+	var checkLatestOnly bool
+	var checkReadData bool
+	var checkSamplePct float64
+	var checkQuiet bool
+	var checkShowAll bool
+	if isCheckCmd {
+		checkFS := flag.NewFlagSet("check", flag.ExitOnError)
+		bPtr := checkFS.Int64("b", 0, "Check only the snapshot as of backup ID (default: all retained backups)")
+		latestPtr := checkFS.Bool("latest", false, "Check only the latest backup snapshot")
+		readDataPtr := checkFS.Bool("read-data", false, "Download, decrypt, decompress, and verify 100% of referenced chunks")
+		samplePtr := checkFS.String("sample", "", "Download and verify a random sample percentage of chunks (e.g. 5% or 10)")
+		qPtr := checkFS.Bool("q", false, "Summary counts only")
+		vPtr := checkFS.Bool("v", verbose, "List all integrity issues without truncation")
+		remArgs, _ := parseSubcommandFlags(checkFS, args[1:])
+		if len(remArgs) > 0 {
+			log.Fatalf("Usage: client check [-b backup_id | --latest] [--sample 5%% | --read-data] [-q] [-v]")
+		}
+		if *samplePtr != "" {
+			pct, pErr := client.ParseSamplePercent(*samplePtr)
+			if pErr != nil {
+				log.Fatalf("Invalid --sample: %v", pErr)
+			}
+			checkSamplePct = pct
+		}
+		checkBackupID = *bPtr
+		checkLatestOnly = *latestPtr
+		checkReadData = *readDataPtr
+		checkQuiet = *qPtr
+		checkShowAll = *vPtr
 	}
 
 	var backupSources []config.BackupSource
@@ -1239,6 +1272,32 @@ func main() {
 		fmt.Println("=========================================")
 
 		database.Close()
+		return
+	}
+
+	if isCheckCmd {
+		var maxChunkBytes uint64
+		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
+			maxChunkBytes = uint64(cfg.Crypto.BlockSizeBytes)
+		}
+		rep, cErr := client.RunRemoteCheck(context.Background(), client.CheckOptions{
+			DB:            database,
+			RPCClient:     rpcClient,
+			DataKey:       dataKey,
+			BackupID:      checkBackupID,
+			LatestOnly:    checkLatestOnly,
+			ReadData:      checkReadData,
+			SamplePercent: checkSamplePct,
+			MaxChunkBytes: maxChunkBytes,
+		})
+		database.Close()
+		if cErr != nil {
+			log.Fatalf("Remote integrity check failed: %v", cErr)
+		}
+		client.FormatCheckReport(os.Stdout, rep, checkQuiet, checkShowAll)
+		if !rep.OK() {
+			exitCode = 1
+		}
 		return
 	}
 
@@ -2329,6 +2388,7 @@ func printTopUsage() {
 	fmt.Println("  backup [--list] [--dry-run] [--seal] [dir...]  Back up specified/configured directories (--seal triggers immediate off-site replication)")
 	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
 	fmt.Println("  diff [id1 [id2]] [-m] [-q] [path]  Compare two backup snapshots in local backup.db (offline)")
+	fmt.Println("  check [--sample 5%|--read-data] Audit server blob inventory and decrypt/verify chunks in memory")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
 	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
@@ -2427,6 +2487,22 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  -b int    Backup ID to compare against (0 = latest)")
 		fmt.Println("  -v        List all differing files including extra local files")
 		fmt.Println("  -q        Summary counts only")
+		return true
+	case "check":
+		fmt.Println("Usage: client [global options] check [-b backup_id | --latest] [--sample 5% | --read-data] [-q] [-v]")
+		fmt.Println("\nVerify local backup.db integrity, confirm the server holds every referenced encrypted chunk")
+		fmt.Println("for this client, and optionally stream/decrypt/decompress chunks in memory (zero disk writes).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  -b int           Check only the snapshot as of backup ID (default: all retained backups)")
+		fmt.Println("  --latest         Check only the newest backup snapshot")
+		fmt.Println("  --sample string  Download, decrypt, decompress, and verify a random sample of chunks (e.g. 5% or 10)")
+		fmt.Println("  --read-data      Download, decrypt, decompress, and verify 100% of referenced chunks and file sizes")
+		fmt.Println("  -q               Summary counts only")
+		fmt.Println("  -v               List all integrity issues without truncation")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client check                   # fast SQLite + server blob inventory audit")
+		fmt.Println("  client check --sample 5%       # also cryptographically verify a random 5% sample of chunks")
+		fmt.Println("  client check --read-data       # full end-to-end cryptographic verification of all chunks")
 		return true
 	case "restore":
 		fmt.Println("Usage: client [global options] restore [-b backup_id] <file_or_dir> [destination_dir]")

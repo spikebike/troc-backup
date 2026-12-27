@@ -133,6 +133,17 @@ Compare two point-in-time backup snapshots recorded in local `backup.db` (**offl
 - `-q`: print summary counts and size delta only.
 - `-v`: list all differing entries without truncating large diff lists.
 
+### check
+```
+client check [-b backup_id | --latest] [--sample 5% | --read-data] [-q] [-v]
+```
+Audit local `backup.db` structural/foreign-key integrity and verify against the remote server that every referenced encrypted chunk is present and actively owned by this client, plus report how many special recovery bundles exist on the server. Exits with status `1` if any SQLite, manifest, missing-blob, or chunk-verification error is detected.
+- **Default (fast inventory mode):** Checks all retained backups against the server's `ListAllItems` inventory in seconds without downloading chunk payloads.
+- `--sample <pct>` (e.g. `5%` or `10`): cryptographically samples that percentage of unique referenced chunks (`crypto/rand`), streams them over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0`, and verifies ciphertext BLAKE3, `XChaCha20-Poly1305` AEAD tags, convergent 24-byte keyed nonces, and memory-capped Zstandard decompression in memory without writing to disk.
+- `--read-data`: downloads, decrypts, decompresses, and verifies **100%** of unique referenced chunks once, and cross-checks every file version's reconstructed plaintext byte size (plus single-chunk whole-file `hash_plain` BLAKE3).
+- `-b <id>` / `--latest`: scope the check to a specific backup snapshot (or the newest backup) instead of all retained versions.
+- `-q` / `-v`: summary-only output (`-q`) or list all detected issues without truncation (`-v`).
+
 ### verify
 ```
 client verify [-b backup_id] [-v] [-q] <dir>
