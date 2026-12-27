@@ -376,11 +376,14 @@ func main() {
 	isBackupListCmd := false
 	isBackupDryRun := false
 	isBackupSeal := false
+	cliOneFileSystem := false
 	if isBackupCmd {
 		backupFS := flag.NewFlagSet("backup", flag.ExitOnError)
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
 		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
+		backupFS.BoolVar(&cliOneFileSystem, "x", false, "Do not cross filesystem mount boundaries (same as --one-file-system)")
+		backupFS.BoolVar(&cliOneFileSystem, "one-file-system", false, "Do not cross filesystem mount boundaries (-x)")
 		var cliExcludes stringSliceFlag
 		backupFS.Var(&cliExcludes, "exclude", "Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
 		backupFS.Var(&v, "v", "Print once-a-minute progress totals (use -vv or -v -v for per-file logging)")
@@ -392,7 +395,7 @@ func main() {
 		isBackupSeal = *sealFlag
 
 		// Pre-resolve configured backup_directories so explicit CLI dirs also inherit
-		// matching client.yaml excludes unless overridden.
+		// matching client.yaml excludes and per-directory one_file_system settings.
 		var resolvedCfgSources []config.BackupSource
 		for _, src := range cfg.BackupDirectories {
 			absPath, err := filepath.Abs(expandHomePath(src.Path))
@@ -402,8 +405,9 @@ func main() {
 			}
 			absPath = filepath.Clean(absPath)
 			resolvedCfgSources = append(resolvedCfgSources, config.BackupSource{
-				Path:     absPath,
-				Excludes: resolveExcludesForRoot(absPath, src.Excludes),
+				Path:          absPath,
+				Excludes:      resolveExcludesForRoot(absPath, src.Excludes),
+				OneFileSystem: src.OneFileSystem,
 			})
 		}
 
@@ -426,31 +430,43 @@ func main() {
 					log.Fatalf("Path %s is not a directory", absPath)
 				}
 
-				// Combine any matching client.yaml excludes + CLI --exclude flags.
+				// Combine any matching client.yaml excludes + CLI --exclude flags, and
+				// inherit the deepest matching per-directory one_file_system setting.
 				var combinedExcludes []string
+				var inheritedOneFS *bool
+				bestMatchLen := -1
 				sep := string(os.PathSeparator)
 				for _, cs := range resolvedCfgSources {
 					if absPath == cs.Path || strings.HasPrefix(absPath, cs.Path+sep) || cs.Path == sep {
 						combinedExcludes = append(combinedExcludes, cs.Excludes...)
+						if cs.OneFileSystem != nil && len(cs.Path) > bestMatchLen {
+							val := *cs.OneFileSystem
+							inheritedOneFS = &val
+							bestMatchLen = len(cs.Path)
+						}
 					}
 				}
 				combinedExcludes = append(combinedExcludes, cliExcludes...)
 
+				effectiveOneFS := cfg.EffectiveOneFileSystem(config.BackupSource{OneFileSystem: inheritedOneFS}, cliOneFileSystem)
 				backupSources = append(backupSources, config.BackupSource{
-					Path:     absPath,
-					Excludes: resolveExcludesForRoot(absPath, combinedExcludes),
+					Path:          absPath,
+					Excludes:      resolveExcludesForRoot(absPath, combinedExcludes),
+					OneFileSystem: &effectiveOneFS,
 				})
 			}
 		} else {
-			// Use configured directories (+ any extra CLI --exclude flags)
+			// Use configured directories (+ any extra CLI --exclude / -x flags)
 			if len(resolvedCfgSources) == 0 {
-				log.Fatalf("Usage: client backup [--list] [--exclude path] <dir1> [dir2] ... (or configure backup_directories in %s)", *configPath)
+				log.Fatalf("Usage: client backup [-x] [--list] [--exclude path] <dir1> [dir2] ... (or configure backup_directories in %s)", *configPath)
 			}
 			for _, cs := range resolvedCfgSources {
 				combined := append(append([]string{}, cs.Excludes...), cliExcludes...)
+				effectiveOneFS := cfg.EffectiveOneFileSystem(cs, cliOneFileSystem)
 				backupSources = append(backupSources, config.BackupSource{
-					Path:     cs.Path,
-					Excludes: resolveExcludesForRoot(cs.Path, combined),
+					Path:          cs.Path,
+					Excludes:      resolveExcludesForRoot(cs.Path, combined),
+					OneFileSystem: &effectiveOneFS,
 				})
 			}
 		}
@@ -1200,6 +1216,7 @@ func main() {
 				Sources:           backupSources,
 				GlobalExcludes:    globalExcludes,
 				ExcludeCaches:     &excludeCaches,
+				OneFileSystem:     cfg.OneFileSystem || cliOneFileSystem,
 				ExcludeSQLiteDB:   actualDBPath,
 				ScanThreads:       cfg.Pipeline.ScanThreads,
 				CryptoThreads:     cfg.Pipeline.CryptoThreads,
@@ -1276,11 +1293,15 @@ func main() {
 
 		crawler := client.NewCrawler(database, dbJobChan, backupPaths, jobChan, scanThreads, extraVerbose)
 		crawler.ExcludeCaches = excludeCaches
+		crawler.OneFileSystem = cfg.OneFileSystem || cliOneFileSystem
 		crawler.AddGlobalExcludes(globalExcludes)
 		crawler.ExcludeSQLiteDB(actualDBPath)
 		for _, s := range backupSources {
 			if len(s.Excludes) > 0 {
 				crawler.SetExcludes(s.Path, s.Excludes)
+			}
+			if s.OneFileSystem != nil {
+				crawler.SetOneFileSystem(s.Path, *s.OneFileSystem)
 			}
 		}
 
@@ -1390,8 +1411,12 @@ func main() {
 		stats.PrintSummary()
 
 		if verbose {
-			if skipped := crawler.Metrics().SkippedCacheDirs; skipped > 0 {
-				fmt.Printf("Skipped %d cache-tagged directory(ies) (CACHEDIR.TAG / .nobackup).\n", skipped)
+			m := crawler.Metrics()
+			if m.SkippedCacheDirs > 0 {
+				fmt.Printf("Skipped %d cache-tagged directory(ies) (CACHEDIR.TAG / .nobackup).\n", m.SkippedCacheDirs)
+			}
+			if m.SkippedMountDirs > 0 {
+				fmt.Printf("Skipped %d cross-filesystem mountpoint directory(ies) (-x / one_file_system).\n", m.SkippedMountDirs)
 			}
 			byFiles, byBytes := crawler.TopChurnDirs(10)
 			client.PrintTopChurnDirs(os.Stdout, byFiles, byBytes)

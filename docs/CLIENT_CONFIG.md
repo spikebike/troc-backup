@@ -9,6 +9,7 @@
 | `host_name` | string | Optional host identifier (e.g. `web-01`) for managed hosts provisioned from a Group/Fleet Root Mnemonic via `client provision -host <name>` or `client init -host <name>`. |
 | `host_key` | string | Optional 64-character hex 256-bit per-host seed derived from a Group/Fleet Root Mnemonic (`HKDF(groupSeed, "p2p-backup-host-seed-v1:" + host_name)`). Replaces `mnemonic` on managed hosts so the Group Mnemonic never lives on disk. |
 | `exclude_caches` | bool | Default `true`. Automatically skips any directory containing a valid [Cache Directory Tagging Specification](https://bford.info/cachedir/) `CACHEDIR.TAG` file (`Signature: 8a477f597d28d172789f06886806bc55`) or a `.nobackup` marker file. Set to `false` to back up cache-tagged directories. |
+| `one_file_system` | bool | Default `false`. When `true`, stay on each backup root's filesystem (`st_dev`) and skip subdirectories or bind-mounted files on other mounted filesystems (same as `client backup -x` / `--one-file-system`). Can be overridden per entry under `backup_directories`. |
 | `excludes` | []string | Global exclude paths or glob patterns applied across all backed-up directories. Supports `~`, absolute paths, basename globs (`*.tmp`), and recursive `**` globs (`**/.cache`, `**/CacheStorage`, `**/Code Cache`, `**/storage/default/*/cache`). Fresh configs created by `client init` / `client provision` are pre-populated with sensible desktop browser/trash cache defaults. |
 
 ## server
@@ -64,6 +65,7 @@ A list of directories to back up by default if none are specified on the command
 |-----------|------|-------------|
 | `path` | string | Path to the directory to back up (supports leading `~`) |
 | `excludes` | []string | List of subdirectories, files, or glob patterns to skip for this root (supports leading `~`, absolute paths, paths relative to `path`, basename globs like `*.tmp`, and recursive `**` globs like `**/.cache`) |
+| `one_file_system` | bool | Optional per-directory override for `one_file_system`. Precedence: CLI `-x` / `--one-file-system` (when passed) → per-directory `one_file_system` → top-level `one_file_system` (default `false`). |
 
 ## Example
 ```yaml
@@ -89,10 +91,12 @@ excludes:
 
 backup_directories:
   - path: "~"
+    one_file_system: false
     excludes:
       - "~/models"
       - "tmp"
-  - path: "/etc"
+  - path: "/"
+    one_file_system: true
 
 crypto:
   # Optional: uncomment and share across machines in a trusted group (e.g. a department)

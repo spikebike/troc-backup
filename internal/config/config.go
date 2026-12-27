@@ -8,8 +8,9 @@ import (
 )
 
 type BackupSource struct {
-	Path     string   `yaml:"path"`
-	Excludes []string `yaml:"excludes"`
+	Path          string   `yaml:"path"`
+	Excludes      []string `yaml:"excludes,omitempty"`
+	OneFileSystem *bool    `yaml:"one_file_system,omitempty"` // Optional per-directory mount-boundary override
 }
 
 // ClientConfig represents the configuration for the trusted client node.
@@ -56,8 +57,9 @@ type ClientConfig struct {
 		AutoPrune       bool `yaml:"auto_prune,omitempty"`        // If true, automatically run retention prune at the end of `client backup`
 	} `yaml:"retention,omitempty"`
 
-	ExcludeCaches     *bool          `yaml:"exclude_caches,omitempty"` // Default true: skip directories containing CACHEDIR.TAG or .nobackup
-	Excludes          []string       `yaml:"excludes,omitempty"`       // Global exclude patterns/paths (supports ~ and ** globs, e.g. "**/.cache")
+	ExcludeCaches     *bool          `yaml:"exclude_caches,omitempty"`  // Default true: skip directories containing CACHEDIR.TAG or .nobackup
+	OneFileSystem     bool           `yaml:"one_file_system,omitempty"` // Default false: stay on each backup root's filesystem (-x / --one-file-system)
+	Excludes          []string       `yaml:"excludes,omitempty"`        // Global exclude patterns/paths (supports ~ and ** globs, e.g. "**/.cache")
 	BackupDirectories []BackupSource `yaml:"backup_directories"`
 }
 
@@ -82,6 +84,21 @@ func (c *ClientConfig) EffectiveExcludeCaches() bool {
 		return true
 	}
 	return *c.ExcludeCaches
+}
+
+// EffectiveOneFileSystem resolves whether mount boundaries should be enforced for src,
+// honoring precedence: cliFlag (when true) -> src.OneFileSystem (when non-nil) -> c.OneFileSystem.
+func (c *ClientConfig) EffectiveOneFileSystem(src BackupSource, cliFlag bool) bool {
+	if cliFlag {
+		return true
+	}
+	if src.OneFileSystem != nil {
+		return *src.OneFileSystem
+	}
+	if c != nil {
+		return c.OneFileSystem
+	}
+	return false
 }
 
 // PeerConfig represents a remote peer in the server configuration.

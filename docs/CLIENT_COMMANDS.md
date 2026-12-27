@@ -88,14 +88,15 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 
 ### backup
 ```
-client backup [-v|-vv] [--exclude path] <dir1> [dir2] ...
+client backup [-v|-vv] [-x|--one-file-system] [--exclude path] <dir1> [dir2] ...
 client backup --seal [dir1 dir2 ...]
-client backup --dry-run [dir1 dir2 ...]
+client backup --dry-run [-x|--one-file-system] [dir1 dir2 ...]
 client backup --list
 ```
 Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
-- `--exclude <pattern>`: exclude a path or glob pattern (repeatable, e.g., `client backup ~ --exclude ~/models --exclude '**/.cache' --exclude '*.tmp'`). Supports `~`, absolute paths, root-relative paths, basename globs (`*.tmp`), and recursive `**` globs (`**/CacheStorage`, `**/storage/default/*/cache`). Explicit CLI directories also automatically inherit global `excludes:` and any matching per-directory `excludes:` configured in `client.yaml`.
+- `-x`, `--one-file-system`: stay on each backup root's filesystem (`st_dev`) and skip subdirectories or bind-mounted files located on different mounted filesystems (e.g. `/proc`, `/sys`, `/dev`, `/run`, NFS/SMB mounts, USB drives, or separate partitions unless also passed explicitly as a backup root). Overrides `one_file_system` in `client.yaml` for this run; skipped mountpoints are preserved in `backup.db` rather than marked deleted.
+- `--exclude <pattern>`: exclude a path or glob pattern (repeatable, e.g., `client backup ~ --exclude ~/models --exclude '**/.cache' --exclude '*.tmp'`). Supports `~`, absolute paths, root-relative paths, basename globs (`*.tmp`), and recursive `**` globs (`**/CacheStorage`, `**/storage/default/*/cache`). Explicit CLI directories also automatically inherit global `excludes:`, matching per-directory `excludes:`, and per-directory `one_file_system:` settings configured in `client.yaml`.
 - `-v`: print a once-a-minute progress line with elapsed runtime, directories/files walked, backup size, changed files/bytes (churn), files queued for encryption and upload, and files/bytes uploaded, plus a Top 10 Churn Directories summary (by changed files and by bytes) and skipped cache-directory count at completion. On incremental runs of previously backed-up directories, prints `Progress percentages based on previous backup (...)` and includes directory/file completion percentages.
 - `-vv` (or `-v -v`): includes the once-a-minute progress line plus detailed per-file and per-batch pipeline logging.
 - `--seal`: immediately seal the server's active partial open shard after backup completes so the new data is erasure-coded and pushed off-site right away instead of waiting to fill a full shard or hit the server's `storage.seal_idle_minutes` auto-seal timer.

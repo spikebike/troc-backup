@@ -22,6 +22,7 @@ type DryRunOptions struct {
 	Sources           []config.BackupSource
 	GlobalExcludes    []string
 	ExcludeCaches     *bool // Defaults to true when nil
+	OneFileSystem     bool  // Default mount-boundary fallback when src.OneFileSystem == nil
 	ExcludeSQLiteDB   string
 	ScanThreads       int
 	CryptoThreads     int
@@ -63,6 +64,9 @@ func (r *DryRunReport) PrintSummary(w io.Writer) {
 	fmt.Fprintf(w, "  Deleted files:         %d (%s)\n", r.Crawl.DeletedFiles, formatBytes(r.Crawl.DeletedBytes))
 	if r.Crawl.SkippedCacheDirs > 0 {
 		fmt.Fprintf(w, "  Skipped cache dirs:    %d (CACHEDIR.TAG / .nobackup)\n", r.Crawl.SkippedCacheDirs)
+	}
+	if r.Crawl.SkippedMountDirs > 0 {
+		fmt.Fprintf(w, "  Skipped mount dirs:    %d (-x / one_file_system)\n", r.Crawl.SkippedMountDirs)
 	}
 	fmt.Fprintln(w, "---------------------------------------------------------------------------------")
 	fmt.Fprintf(w, "Files needing upload:    %d (%s raw)\n", r.FilesToUpload, formatBytes(r.FilesToUploadRawBytes))
@@ -124,6 +128,7 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	archiveChan := make(chan FileArchive, 1000)
 
 	crawler := NewCrawler(opts.DB, nil, backupPaths, jobChan, scanThreads, opts.Verbose)
+	crawler.OneFileSystem = opts.OneFileSystem
 	if opts.ExcludeCaches != nil {
 		crawler.ExcludeCaches = *opts.ExcludeCaches
 	}
@@ -136,6 +141,9 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	for _, s := range opts.Sources {
 		if len(s.Excludes) > 0 {
 			crawler.SetExcludes(s.Path, s.Excludes)
+		}
+		if s.OneFileSystem != nil {
+			crawler.SetOneFileSystem(s.Path, *s.OneFileSystem)
 		}
 	}
 

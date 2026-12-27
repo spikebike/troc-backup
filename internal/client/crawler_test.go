@@ -626,3 +626,218 @@ func TestDeletedSubdirectoriesAndPointInTimeSnapshotLifecycle(t *testing.T) {
 		t.Fatalf("Verify -b 4 mismatch: rep=%+v err=%v", vRep4, err)
 	}
 }
+
+func TestCrawlerOneFileSystemPerDirAndPerRunAndPreservesSkippedMounts(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	// Check EffectiveOneFileSystem config precedence: CLI -x -> per-dir -> top-level -> false.
+	boolPtr := func(b bool) *bool { return &b }
+	cfgOff := &config.ClientConfig{OneFileSystem: false}
+	cfgOn := &config.ClientConfig{OneFileSystem: true}
+	if cfgOff.EffectiveOneFileSystem(config.BackupSource{}, false) {
+		t.Fatalf("expected default false")
+	}
+	if !cfgOn.EffectiveOneFileSystem(config.BackupSource{}, false) {
+		t.Fatalf("expected top-level true inherited")
+	}
+	if cfgOn.EffectiveOneFileSystem(config.BackupSource{OneFileSystem: boolPtr(false)}, false) {
+		t.Fatalf("expected per-dir false to override top-level true")
+	}
+	if !cfgOn.EffectiveOneFileSystem(config.BackupSource{OneFileSystem: boolPtr(false)}, true) {
+		t.Fatalf("expected CLI -x true to override per-dir false")
+	}
+
+	rootA := filepath.Join(tmpDir, "rootA")
+	mountedHome := filepath.Join(rootA, "mounted_home")
+	mntNAS := filepath.Join(rootA, "mnt_nas")
+	mntUSB := filepath.Join(mountedHome, "user", "mnt_usb")
+	rootB := filepath.Join(tmpDir, "rootB")
+	rootBCross := filepath.Join(rootB, "cross_mount_allowed")
+
+	writeF := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	sameDevFile := filepath.Join(rootA, "same_dev", "keep.txt")
+	nasFile := filepath.Join(mntNAS, "remote.txt")
+	nasNewLater := filepath.Join(mntNAS, "added_while_skipped.txt")
+	bindFile := filepath.Join(rootA, "bind_file.img")
+	homeDoc := filepath.Join(mountedHome, "user", "doc.txt")
+	homeEphemeral := filepath.Join(mountedHome, "user", "ephemeral_in_home.txt")
+	usbFile := filepath.Join(mntUSB, "usb.txt")
+	rootBLocal := filepath.Join(rootB, "local.txt")
+	rootBShared := filepath.Join(rootBCross, "shared.txt")
+
+	writeF(sameDevFile, "rootA-same-fs")
+	writeF(nasFile, "nas-fs-v1")
+	writeF(bindFile, "bind-mounted-file-v1")
+	writeF(homeDoc, "home-partition-doc")
+	writeF(homeEphemeral, "home-deleted-in-b2")
+	writeF(usbFile, "usb-mount-v1")
+	writeF(rootBLocal, "rootB-local")
+	writeF(rootBShared, "rootB-cross-mount")
+
+	// Simulate distinct st_dev mountpoints deterministically without requiring CAP_SYS_ADMIN:
+	//   rootA          -> dev 10
+	//   mntNAS         -> dev 20
+	//   bindFile       -> dev 30 (single-file bind mount inside rootA)
+	//   mountedHome    -> dev 40 (separate partition also configured as an explicit root!)
+	//   mntUSB         -> dev 50 (nested mount inside mountedHome)
+	//   rootB          -> dev 60
+	//   rootBCross     -> dev 70
+	fakeDevLookup := func(path string, _ os.FileInfo) uint64 {
+		clean := filepath.Clean(path)
+		switch {
+		case clean == bindFile:
+			return 30
+		case isSameOrDescendant(clean, mntUSB):
+			return 50
+		case isSameOrDescendant(clean, mountedHome):
+			return 40
+		case isSameOrDescendant(clean, mntNAS):
+			return 20
+		case isSameOrDescendant(clean, rootA):
+			return 10
+		case isSameOrDescendant(clean, rootBCross):
+			return 70
+		case isSameOrDescendant(clean, rootB):
+			return 60
+		default:
+			return 1
+		}
+	}
+
+	database, err := db.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	rpcMock := newMemBlobRPC()
+	key := bytes.Repeat([]byte{0x51}, 32)
+
+	runMountBackup := func(backupID int64, roots []string, defaultOneFS bool, perRoot map[string]bool) CrawlMetrics {
+		t.Helper()
+		dbJobChan := make(chan db.DBJob, 256)
+		dbDone := db.StartDBWriter(database, dbJobChan)
+		resCh := make(chan db.DBResult, 1)
+		dbJobChan <- db.DBJob{
+			Query:      "INSERT INTO backups (id, start_time, status) VALUES (?, CURRENT_TIMESTAMP, 'running')",
+			Args:       []any{backupID},
+			ResultChan: resCh,
+		}
+		if r := <-resCh; r.Err != nil {
+			t.Fatalf("insert backup %d: %v", backupID, r.Err)
+		}
+
+		jobChan := make(chan FileJob, 64)
+		uploadChan := make(chan UploadJob, 64)
+		archiveChan := make(chan FileArchive, 64)
+		stats := NewBackupStats()
+
+		crawler := NewCrawler(database, dbJobChan, roots, jobChan, 2, false)
+		crawler.OneFileSystem = defaultOneFS
+		crawler.devLookup = fakeDevLookup
+		for r, en := range perRoot {
+			crawler.SetOneFileSystem(r, en)
+		}
+
+		uploader := NewUploader(dbJobChan, uploadChan, rpcMock, 1, 10, false, false, backupID, stats)
+		stateManager := NewStateManager(database, dbJobChan, archiveChan, false)
+		cryptoPool := NewCryptoPool(key, 2, uploadChan, archiveChan, false, true, stats, 10, 1)
+		cryptoPool.SetBlockSize(64 * 1024)
+
+		go stateManager.Start()
+		uploader.Start()
+		cryptoPool.Start(jobChan)
+		crawler.Start(backupID)
+		cryptoPool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		uploader.Wait()
+		stateManager.Wait()
+		finCh := make(chan db.DBResult, 1)
+		dbJobChan <- db.DBJob{
+			Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = ?",
+			Args:       []any{backupID},
+			ResultChan: finCh,
+		}
+		<-finCh
+		close(dbJobChan)
+		<-dbDone
+		return crawler.Metrics()
+	}
+
+	// 1. Backup #1 with OneFileSystem=false: crawls across all mount boundaries (8 files).
+	m1 := runMountBackup(1, []string{rootA, rootB}, false, nil)
+	if m1.NewFiles != 8 || m1.SkippedMountDirs != 0 {
+		t.Fatalf("Backup #1 expected 8 new files and 0 skipped mounts, got %+v", m1)
+	}
+
+	// Before Backup #2:
+	// - Add a brand-new file inside skipped mntNAS (must NOT be crawled when rootA has one_file_system=true)
+	// - Add a brand-new file inside rootBCross (MUST be crawled because rootB has per-dir one_file_system=false!)
+	// - Delete homeEphemeral inside mountedHome (MUST be marked deleted because mountedHome is an explicit root!)
+	writeF(nasNewLater, "must-be-skipped-by-one-file-system")
+	rootBNewCross := filepath.Join(rootBCross, "new_in_b2.txt")
+	writeF(rootBNewCross, "allowed-by-per-dir-override")
+	if err := os.Remove(homeEphemeral); err != nil {
+		t.Fatalf("remove homeEphemeral: %v", err)
+	}
+
+	// 2. Backup #2: global OneFileSystem=true, mountedHome explicitly included as its own root,
+	//    and rootB overridden per-directory to one_file_system=false!
+	m2 := runMountBackup(2, []string{rootA, mountedHome, rootB}, true, map[string]bool{
+		rootB: false,
+	})
+	// Skipped mount dirs: mnt_nas (under rootA) and mnt_usb (under mountedHome) = 2!
+	// (mountedHome is NOT counted as a skipped mount because it is an active root itself!)
+	if m2.SkippedMountDirs != 2 {
+		t.Fatalf("Backup #2 expected SkippedMountDirs=2 (mnt_nas + mnt_usb), got %+v", m2)
+	}
+	if m2.NewFiles != 1 {
+		t.Fatalf("Backup #2 expected exactly 1 new file (rootBCross/new_in_b2.txt), got %+v", m2)
+	}
+	if m2.DeletedFiles != 1 {
+		t.Fatalf("Backup #2 expected exactly 1 deleted file (homeEphemeral) and 0 false deletions on skipped mounts, got %+v", m2)
+	}
+
+	// Verify backup.db state after Backup #2:
+	// - nasNewLater was NOT backed up
+	// - previously backed-up nasFile, usbFile, and bindFile remain active (NOT falsely marked deleted!)
+	// - homeEphemeral WAS marked deleted
+	// - rootBNewCross WAS backed up
+	activeEntries, err := ListBackedUpFiles(database, ctx, tmpDir, 0, false)
+	if err != nil {
+		t.Fatalf("ListBackedUpFiles: %v", err)
+	}
+	activeSet := make(map[string]bool, len(activeEntries))
+	for _, e := range activeEntries {
+		activeSet[e.FullPath] = true
+	}
+	for _, mustStayActive := range []string{sameDevFile, nasFile, bindFile, homeDoc, usbFile, rootBLocal, rootBShared, rootBNewCross} {
+		if !activeSet[mustStayActive] {
+			t.Fatalf("expected %s to remain active in backup.db, active=%v", mustStayActive, activeSet)
+		}
+	}
+	for _, mustBeAbsent := range []string{nasNewLater, homeEphemeral} {
+		if activeSet[mustBeAbsent] {
+			t.Fatalf("expected %s NOT to be active in backup.db", mustBeAbsent)
+		}
+	}
+
+	// 3. Backup #3: CLI -x override forces rootB onto one_file_system=true as well -> skips rootBCross too!
+	m3 := runMountBackup(3, []string{rootA, mountedHome, rootB}, true, map[string]bool{
+		rootB: true,
+	})
+	if m3.SkippedMountDirs != 3 || m3.DeletedFiles != 0 {
+		t.Fatalf("Backup #3 expected SkippedMountDirs=3 (mnt_nas + mnt_usb + cross_mount_allowed) and 0 deletions, got %+v", m3)
+	}
+}

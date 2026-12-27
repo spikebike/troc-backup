@@ -32,6 +32,7 @@ type DirChurnStat struct {
 type CrawlMetrics struct {
 	DirsWalked       int64
 	SkippedCacheDirs int64
+	SkippedMountDirs int64
 	UnchangedFiles   int64
 	UnchangedBytes   int64
 	NewFiles         int64
@@ -68,6 +69,8 @@ type Crawler struct {
 	Excludes        map[string][]string // rootDir -> patterns
 	GlobalExcludes  []string            // paths or glob patterns excluded across all roots
 	ExcludeCaches   bool                // Skip directories containing valid CACHEDIR.TAG or .nobackup (default true)
+	OneFileSystem   bool                // Default mount-boundary setting when not overridden per root (-x / one_file_system)
+	rootOneFS       map[string]bool     // cleanRootDir -> per-directory one_file_system override
 	ScanThreads     int
 	JobChan         chan<- FileJob
 	CurrentBackupID int64
@@ -75,6 +78,7 @@ type Crawler struct {
 
 	dirsWalked       atomic.Int64
 	skippedCacheDirs atomic.Int64
+	skippedMountDirs atomic.Int64
 	unchangedFiles   atomic.Int64
 	unchangedBytes   atomic.Int64
 	newFiles         atomic.Int64
@@ -89,7 +93,11 @@ type Crawler struct {
 
 	walkMu          sync.Mutex
 	walkedDirs      map[string]struct{}
+	activeRootSet   map[string]struct{}
 	skippedSubtrees []string
+
+	// Optional unexported device-ID hook for deterministic rootless cross-mount unit tests.
+	devLookup func(path string, info os.FileInfo) uint64
 }
 
 // Metrics returns a snapshot of the files and bytes classified by the crawler.
@@ -97,6 +105,7 @@ func (c *Crawler) Metrics() CrawlMetrics {
 	return CrawlMetrics{
 		DirsWalked:       c.dirsWalked.Load(),
 		SkippedCacheDirs: c.skippedCacheDirs.Load(),
+		SkippedMountDirs: c.skippedMountDirs.Load(),
 		UnchangedFiles:   c.unchangedFiles.Load(),
 		UnchangedBytes:   c.unchangedBytes.Load(),
 		NewFiles:         c.newFiles.Load(),
@@ -189,6 +198,7 @@ func NewCrawler(db *sql.DB, dbJobChan chan<- db.DBJob, backupDirs []string, jobC
 		BackupDirs:    backupDirs,
 		Excludes:      make(map[string][]string),
 		ExcludeCaches: true,
+		rootOneFS:     make(map[string]bool),
 		ScanThreads:   scanThreads,
 		JobChan:       jobChan,
 		Verbose:       verbose,
@@ -207,7 +217,39 @@ func (c *Crawler) AddGlobalExcludes(patterns []string) {
 
 // SetExcludes sets the exclusion patterns for a specific root directory.
 func (c *Crawler) SetExcludes(rootDir string, patterns []string) {
-	c.Excludes[rootDir] = patterns
+	c.Excludes[filepath.Clean(rootDir)] = patterns
+}
+
+// SetOneFileSystem sets a per-directory one_file_system override for rootDir.
+func (c *Crawler) SetOneFileSystem(rootDir string, enabled bool) {
+	if c.rootOneFS == nil {
+		c.rootOneFS = make(map[string]bool)
+	}
+	c.rootOneFS[filepath.Clean(rootDir)] = enabled
+}
+
+func (c *Crawler) isOneFileSystemForRoot(cleanRoot string) bool {
+	if c.rootOneFS != nil {
+		if enabled, ok := c.rootOneFS[cleanRoot]; ok {
+			return enabled
+		}
+	}
+	return c.OneFileSystem
+}
+
+func (c *Crawler) deviceID(path string, info os.FileInfo) uint64 {
+	if c.devLookup != nil {
+		return c.devLookup(path, info)
+	}
+	dev, _, _ := extractDevInoNlink(info)
+	return dev
+}
+
+func (c *Crawler) isActiveRoot(cleanPath string) bool {
+	c.walkMu.Lock()
+	_, ok := c.activeRootSet[cleanPath]
+	c.walkMu.Unlock()
+	return ok
 }
 
 // ExcludeSQLiteDB excludes a SQLite database file and its WAL/SHM/journal sidecar
@@ -348,6 +390,12 @@ func (c *Crawler) isExcluded(path string) bool {
 	return false
 }
 
+type crawlDirTask struct {
+	path       string
+	rootDev    uint64
+	enforceDev bool
+}
+
 // Start begins the crawling process across all configured directories.
 func (c *Crawler) Start(backupID int64) {
 	if c.Verbose {
@@ -357,19 +405,8 @@ func (c *Crawler) Start(backupID int64) {
 	c.CurrentBackupID = backupID
 	log.Printf("Started backup job #%d", c.CurrentBackupID)
 
-	c.walkMu.Lock()
-	c.walkedDirs = make(map[string]struct{})
-	c.skippedSubtrees = nil
-	c.walkMu.Unlock()
-
-	dirQueue := make(chan string, 10000)
-	var wg sync.WaitGroup
-
-	// Spawn scanner workers
-	for i := 0; i < c.ScanThreads; i++ {
-		go c.crawlerWorker(dirQueue, &wg)
-	}
-
+	activeRootSet := make(map[string]struct{}, len(c.BackupDirs))
+	var rootTasks []crawlDirTask
 	var activeRoots []string
 	for _, dir := range c.BackupDirs {
 		cleanRoot := filepath.Clean(dir)
@@ -379,10 +416,43 @@ func (c *Crawler) Start(backupID int64) {
 			}
 			continue
 		}
+		if _, dup := activeRootSet[cleanRoot]; dup {
+			continue
+		}
+		enforce := c.isOneFileSystemForRoot(cleanRoot)
+		var rootDev uint64
+		if enforce {
+			if rInfo, err := os.Stat(cleanRoot); err == nil {
+				rootDev = c.deviceID(cleanRoot, rInfo)
+			}
+		}
+		activeRootSet[cleanRoot] = struct{}{}
 		activeRoots = append(activeRoots, cleanRoot)
-		log.Printf("Syncing directory root: %s", cleanRoot)
+		rootTasks = append(rootTasks, crawlDirTask{
+			path:       cleanRoot,
+			rootDev:    rootDev,
+			enforceDev: enforce && rootDev != 0,
+		})
+	}
+
+	c.walkMu.Lock()
+	c.walkedDirs = make(map[string]struct{})
+	c.activeRootSet = activeRootSet
+	c.skippedSubtrees = nil
+	c.walkMu.Unlock()
+
+	dirQueue := make(chan crawlDirTask, 10000)
+	var wg sync.WaitGroup
+
+	// Spawn scanner workers
+	for i := 0; i < c.ScanThreads; i++ {
+		go c.crawlerWorker(dirQueue, &wg)
+	}
+
+	for _, rt := range rootTasks {
+		log.Printf("Syncing directory root: %s", rt.path)
 		wg.Add(1)
-		dirQueue <- cleanRoot
+		dirQueue <- rt
 	}
 
 	wg.Wait()
@@ -397,13 +467,13 @@ func (c *Crawler) Start(backupID int64) {
 	log.Printf("Crawler backup indexing complete. Job channel closed.")
 }
 
-func (c *Crawler) crawlerWorker(dirQueue chan string, wg *sync.WaitGroup) {
-	for dirPath := range dirQueue {
-		subDirs := c.syncDirectory(dirPath)
+func (c *Crawler) crawlerWorker(dirQueue chan crawlDirTask, wg *sync.WaitGroup) {
+	for task := range dirQueue {
+		subDirs := c.syncDirectory(task)
 		for _, sd := range subDirs {
 			wg.Add(1)
-			go func(d string) {
-				dirQueue <- d
+			go func(t crawlDirTask) {
+				dirQueue <- t
 			}(sd)
 		}
 		wg.Done()
@@ -412,16 +482,20 @@ func (c *Crawler) crawlerWorker(dirQueue chan string, wg *sync.WaitGroup) {
 
 // syncDirectory compares the filesystem state with the database state for a single directory.
 // Returns a slice of found subdirectories to be enqueued.
-func (c *Crawler) syncDirectory(dirPath string) []string {
-	c.dirsWalked.Add(1)
-	cleanDir := filepath.Clean(dirPath)
+func (c *Crawler) syncDirectory(task crawlDirTask) []crawlDirTask {
+	cleanDir := filepath.Clean(task.path)
 	c.walkMu.Lock()
 	if c.walkedDirs != nil {
+		if _, already := c.walkedDirs[cleanDir]; already {
+			c.walkMu.Unlock()
+			return nil
+		}
 		c.walkedDirs[cleanDir] = struct{}{}
 	}
 	c.walkMu.Unlock()
+	c.dirsWalked.Add(1)
 
-	var subDirs []string
+	var subDirs []crawlDirTask
 
 	// 1. Stat directory via Lstat (refusing to follow mid-crawl symlink swaps)
 	dirInfo, err := os.Lstat(cleanDir)
@@ -491,12 +565,43 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		if c.isExcluded(fullPath) {
 			if entry.IsDir() {
 				c.recordSkippedSubtree(filepath.Clean(fullPath))
+			} else {
+				delete(dbFiles, entry.Name())
 			}
 			continue
 		}
 
 		if entry.IsDir() {
-			subDirs = append(subDirs, fullPath)
+			cleanSub := filepath.Clean(fullPath)
+			// If cleanSub is itself an explicitly configured backup root, let its own
+			// root task crawl it with its own one_file_system / device setting.
+			if c.isActiveRoot(cleanSub) {
+				continue
+			}
+			if task.enforceDev {
+				subInfo, sErr := os.Lstat(cleanSub)
+				if sErr != nil {
+					if !os.IsNotExist(sErr) && !errors.Is(sErr, syscall.ENOTDIR) {
+						c.recordSkippedSubtree(cleanSub)
+					}
+					log.Printf("Failed to stat subdir %s: %v", cleanSub, sErr)
+					continue
+				}
+				subDev := c.deviceID(cleanSub, subInfo)
+				if subDev != 0 && subDev != task.rootDev {
+					c.skippedMountDirs.Add(1)
+					c.recordSkippedSubtree(cleanSub)
+					if c.Verbose {
+						log.Printf("Skipping cross-filesystem mountpoint (-x / one_file_system): %s", cleanSub)
+					}
+					continue
+				}
+			}
+			subDirs = append(subDirs, crawlDirTask{
+				path:       cleanSub,
+				rootDev:    task.rootDev,
+				enforceDev: task.enforceDev,
+			})
 		} else {
 			typ := entry.Type()
 			// Only back up regular files and symbolic links; skip FIFOs/named pipes,
@@ -514,6 +619,17 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		info, err := entry.Info()
 		if err != nil {
 			continue // Skip files we can't stat
+		}
+
+		fullFilePath := filepath.Join(cleanDir, name)
+		fileDev := c.deviceID(fullFilePath, info)
+		if task.enforceDev && fileDev != 0 && fileDev != task.rootDev {
+			// Skip single-file bind mounts from another filesystem without marking deleted.
+			delete(dbFiles, name)
+			if c.Verbose {
+				log.Printf("Skipping cross-filesystem mounted file (-x / one_file_system): %s", fullFilePath)
+			}
+			continue
 		}
 
 		dbState, exists := dbFiles[name]
