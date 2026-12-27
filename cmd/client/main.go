@@ -287,6 +287,7 @@ func main() {
 	isProvisionCmd := (command == "provision")
 	isStatusCmd := (command == "status")
 	isLsCmd := (command == "ls")
+	isDiffCmd := (command == "diff")
 	isVerifyCmd := (command == "verify")
 	isRestoreCmd := (command == "restore")
 	isHistoryCmd := (command == "history")
@@ -368,8 +369,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -602,6 +603,95 @@ func main() {
 		if database != nil {
 			database.Close()
 		}
+		return
+	}
+
+	if isDiffCmd {
+		diffFS := flag.NewFlagSet("diff", flag.ExitOnError)
+		var includeMeta bool
+		diffFS.BoolVar(&includeMeta, "metadata", false, "Include metadata-only changes (mode, owner, mtime)")
+		diffFS.BoolVar(&includeMeta, "m", false, "Include metadata-only changes (shorthand for --metadata)")
+		quietPtr := diffFS.Bool("q", false, "Summary counts and byte delta only")
+		diffAllPtr := diffFS.Bool("v", verbose, "List all differing entries without truncation")
+		dArgs, _ := parseSubcommandFlags(diffFS, args[1:])
+
+		parseSnapArg := func(tok string) (int64, bool) {
+			if strings.EqualFold(tok, "latest") {
+				return 0, true
+			}
+			id, pErr := strconv.ParseInt(tok, 10, 64)
+			if pErr != nil || id < 0 {
+				return 0, false
+			}
+			return id, true
+		}
+
+		var oldID, newID int64
+		var rawFilter string
+		switch len(dArgs) {
+		case 0:
+			// Compare previous -> latest automatically.
+		case 1:
+			if id1, ok := parseSnapArg(dArgs[0]); ok && id1 > 0 {
+				oldID = id1 // Compare #id1 -> latest
+			} else {
+				rawFilter = dArgs[0] // Compare previous -> latest filtered by path
+			}
+		case 2:
+			id1, ok1 := parseSnapArg(dArgs[0])
+			id2, ok2 := parseSnapArg(dArgs[1])
+			switch {
+			case ok1 && id1 > 0 && ok2:
+				oldID = id1
+				newID = id2
+			case ok1 && id1 > 0 && !ok2:
+				oldID = id1
+				rawFilter = dArgs[1]
+			default:
+				if database != nil {
+					database.Close()
+				}
+				log.Fatalf("Usage: client diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]")
+			}
+		case 3:
+			id1, ok1 := parseSnapArg(dArgs[0])
+			id2, ok2 := parseSnapArg(dArgs[1])
+			if !ok1 || id1 <= 0 || !ok2 {
+				if database != nil {
+					database.Close()
+				}
+				log.Fatalf("Usage: client diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]")
+			}
+			oldID = id1
+			newID = id2
+			rawFilter = dArgs[2]
+		default:
+			if database != nil {
+				database.Close()
+			}
+			log.Fatalf("Usage: client diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]")
+		}
+
+		pathFilter := strings.TrimSpace(expandHomePath(rawFilter))
+		if strings.HasPrefix(pathFilter, "./") || strings.HasPrefix(pathFilter, "../") || pathFilter == "." || pathFilter == ".." {
+			if absFilter, aErr := filepath.Abs(pathFilter); aErr == nil {
+				pathFilter = absFilter
+			}
+		}
+
+		rep, dErr := client.DiffSnapshots(context.Background(), database, client.DiffOptions{
+			OldBackupID:     oldID,
+			NewBackupID:     newID,
+			PathFilter:      pathFilter,
+			IncludeMetadata: includeMeta,
+		})
+		if database != nil {
+			database.Close()
+		}
+		if dErr != nil {
+			log.Fatalf("Diff failed: %v", dErr)
+		}
+		client.FormatDiffReport(os.Stdout, rep, *quietPtr, *diffAllPtr)
 		return
 	}
 
@@ -2238,6 +2328,7 @@ func printTopUsage() {
 	fmt.Println("  init [options]                  Guided first-time setup or bare-metal recovery (pass -yes for non-interactive)")
 	fmt.Println("  backup [--list] [--dry-run] [--seal] [dir...]  Back up specified/configured directories (--seal triggers immediate off-site replication)")
 	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
+	fmt.Println("  diff [id1 [id2]] [-m] [-q] [path]  Compare two backup snapshots in local backup.db (offline)")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
 	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
@@ -2312,6 +2403,21 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("\nOptions:")
 		fmt.Println("  -b int    List files as of a specific backup ID (0 = latest)")
 		fmt.Println("  -a        Include deleted files when listing latest backup")
+		return true
+	case "diff":
+		fmt.Println("Usage: client [global options] diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]")
+		fmt.Println("\nCompare two point-in-time backup snapshots recorded in local backup.db (offline).")
+		fmt.Println("Defaults to comparing the previous backup against the latest backup when no IDs are passed,")
+		fmt.Println("or comparing <backup_id1> against the latest backup when one ID is passed.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  -m, --metadata   Also list metadata-only changes (mode, uid:gid, mtime)")
+		fmt.Println("  -q               Summary counts and byte delta only")
+		fmt.Println("  -v               List all differing entries without truncation")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client diff                    # compare previous backup -> latest backup")
+		fmt.Println("  client diff 3                  # compare backup #3 -> latest backup")
+		fmt.Println("  client diff 2 5 ~/docs         # compare backup #2 -> #5 under ~/docs")
+		fmt.Println("  client diff -m 1 2             # include chmod/chown/mtime-only changes")
 		return true
 	case "verify":
 		fmt.Println("Usage: client [global options] verify [-b backup_id] [-v] [-q] [backed_up_dir] <local_dir>")

@@ -121,6 +121,18 @@ List backed-up files recorded in local `backup.db` (**offline** — no server co
 - `-a`: include deleted files when listing the latest state.
 - `path_prefix`: optional substring/directory filter (e.g., `/home/alice/docs`).
 
+### diff
+```
+client diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]
+```
+Compare two point-in-time backup snapshots recorded in local `backup.db` (**offline** — no server connection required), reporting added (`+`), removed (`-`), content/type-modified (`M`), and optional metadata-updated (`U`) files and directories along with added/removed/net byte deltas.
+- With **no backup IDs** (`client diff` or `client diff ~/docs`): compares the **previous backup → latest backup**.
+- With **one backup ID** (`client diff 3` or `client diff 3 ~/docs`): compares **backup `#3` → latest backup**.
+- With **two backup IDs** (`client diff 2 5 [path_prefix]`, or `latest` as the second ID): compares **backup `#2` → backup `#5`**.
+- `-m`, `--metadata`: also list metadata-only updates (`chmod` mode, `uid:gid`, or `mtime` changes on files/directories with identical content).
+- `-q`: print summary counts and size delta only.
+- `-v`: list all differing entries without truncating large diff lists.
+
 ### verify
 ```
 client verify [-b backup_id] [-v] [-q] <dir>
