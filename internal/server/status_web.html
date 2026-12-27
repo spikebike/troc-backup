@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TBR Server Status</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --blue: #58a6ff;
+    --purple: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.45;
+  }
+  .container { max-width: 1180px; margin: 0 auto; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .title-row { display: flex; align-items: center; gap: 10px; }
+  h1 { margin: 0; font-size: 1.25rem; font-weight: 600; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.78rem;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+  }
+  .pill.ok { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .pill.warn { color: var(--amber); border-color: rgba(210,153,34,.4); }
+  .pill.err { color: var(--red); border-color: rgba(248,81,73,.4); }
+  .pill.info { color: var(--blue); border-color: rgba(88,166,255,.4); }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+    display: inline-block;
+  }
+  .pill.err .dot { background: var(--red); }
+  .pill.warn .dot { background: var(--amber); }
+  .controls { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; color: var(--muted); }
+  select, button {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 0.82rem;
+    cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--blue); }
+  .meta { font-size: 0.8rem; color: var(--muted); margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px 0;
+    font-size: 0.82rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .big { font-size: 1.65rem; font-weight: 700; margin-bottom: 6px; }
+  .sub { font-size: 0.83rem; color: var(--muted); }
+  .bar-track {
+    width: 100%;
+    height: 12px;
+    background: #21262d;
+    border-radius: 6px;
+    overflow: hidden;
+    display: flex;
+    margin: 10px 0 8px 0;
+  }
+  .bar-fill { height: 100%; transition: width 0.35s ease; }
+  .bar-green { background: var(--green); }
+  .bar-amber { background: var(--amber); }
+  .bar-red { background: var(--red); }
+  .bar-blue { background: var(--blue); }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.78rem; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  .chart-wrap { width: 100%; height: 74px; margin-top: 6px; }
+  svg.spark { width: 100%; height: 100%; display: block; }
+
+  .table-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .table-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .table-head h2 { margin: 0; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid #21262d; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  tr:last-child td { border-bottom: none; }
+  td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+  .empty { text-align: center; padding: 24px; color: var(--muted); }
+  .reason { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <div class="title-row">
+        <h1 id="nodeTitle">TBR Server Status</h1>
+        <span id="connPill" class="pill ok"><span class="dot"></span><span id="connText">Live</span></span>
+        <span id="rsPill" class="pill info">RS</span>
+      </div>
+      <div class="meta" id="nodeMeta">Connecting...</div>
+    </div>
+    <div class="controls">
+      <label for="refreshSel">Refresh:</label>
+      <select id="refreshSel">
+        <option value="2">2s</option>
+        <option value="5">5s</option>
+        <option value="10" selected>10s</option>
+        <option value="20">20s</option>
+        <option value="0">Paused</option>
+      </select>
+      <button id="refreshBtn" type="button">Refresh now</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Open Shard Buffer</h2>
+      <div class="big" id="openPct">0%</div>
+      <div class="sub" id="openBytes">0 B / 0 B</div>
+      <div class="bar-track">
+        <div class="bar-fill bar-blue" id="openBar" style="width:0%"></div>
+      </div>
+      <div class="sub" id="autoSeal">Idle</div>
+    </div>
+
+    <div class="card">
+      <h2>Sealed Shard Replication</h2>
+      <div class="big" id="repSummary">0 / 0</div>
+      <div class="sub" id="hostedSummary">Hosting 0 peer pieces</div>
+      <div class="bar-track">
+        <div class="bar-fill bar-green" id="repFullBar" style="width:0%"></div>
+        <div class="bar-fill bar-amber" id="repPartBar" style="width:0%"></div>
+        <div class="bar-fill bar-red" id="repUnrepBar" style="width:0%"></div>
+      </div>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--green)"></i><b id="repFull">0</b> full</span>
+        <span><i class="swatch" style="background:var(--amber)"></i><b id="repPart">0</b> partial</span>
+        <span><i class="swatch" style="background:var(--red)"></i><b id="repUnrep">0</b> waiting</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Peer Swarm</h2>
+      <div class="big" id="peerSummary">0 / 0</div>
+      <div class="sub" id="peerDetail">Trusted / Required</div>
+      <div class="bar-track">
+        <div class="bar-fill bar-green" id="peerBar" style="width:0%"></div>
+      </div>
+      <div class="legend">
+        <span><b id="adoptingCount">0</b> adopting</span>
+        <span><b id="rejectedCount">0</b> rejected</span>
+        <span><b id="blobCount">0</b> blobs</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Peer Traffic (Live)</h2>
+      <div class="big" id="rateText">0 B/s</div>
+      <div class="sub" id="totalsText">In: 0 B · Out: 0 B</div>
+      <div class="chart-wrap">
+        <svg class="spark" id="sparkSvg" viewBox="0 0 260 70" preserveAspectRatio="none">
+          <polyline id="inLine" fill="none" stroke="#58a6ff" stroke-width="2" points="0,68 260,68"/>
+          <polyline id="outLine" fill="none" stroke="#3fb950" stroke-width="2" points="0,68 260,68"/>
+        </svg>
+      </div>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--green)"></i>Outbound</span>
+        <span><i class="swatch" style="background:var(--blue)"></i>Inbound</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="table-card">
+    <div class="table-head">
+      <h2>Peers (<span id="peerTableCount">0</span>)</h2>
+      <span class="sub" id="lastUpdated">Never updated</span>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Status</th>
+            <th>Source</th>
+            <th>Address</th>
+            <th>RTT</th>
+            <th>Avail</th>
+            <th>Stored On Peer</th>
+            <th>Hosted For Peer</th>
+            <th>7d Challenges</th>
+            <th>Note</th>
+          </tr>
+        </thead>
+        <tbody id="peerRows">
+          <tr><td colspan="10" class="empty">Loading peers...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  let timer = null;
+  let initializedInterval = false;
+  let prevSample = null;
+  const history = []; // {inRate, outRate}
+  const MAX_POINTS = 30;
+
+  function fmtBytes(n) {
+    if (!n || n <= 0) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
+  }
+
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return h + 'h ' + m + 'm ' + s + 's';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+  }
+
+  function esc(str) {
+    const d = document.createElement('div');
+    d.textContent = str == null ? '' : String(str);
+    return d.innerHTML;
+  }
+
+  function statusClass(st) {
+    if (st === 'trusted') return 'ok';
+    if (st === 'discovered' || st === 'untrusted') return 'warn';
+    if (st === 'rejected' || st === 'blocked') return 'err';
+    return '';
+  }
+
+  function drawSpark() {
+    const inPoly = document.getElementById('inLine');
+    const outPoly = document.getElementById('outLine');
+    if (history.length < 2) return;
+    let maxV = 1024;
+    for (const p of history) {
+      if (p.inRate > maxV) maxV = p.inRate;
+      if (p.outRate > maxV) maxV = p.outRate;
+    }
+    const w = 260, h = 68;
+    const step = w / (MAX_POINTS - 1);
+    const offset = MAX_POINTS - history.length;
+    const inPts = [], outPts = [];
+    for (let i = 0; i < history.length; i++) {
+      const x = ((offset + i) * step).toFixed(1);
+      const yIn = (h - (history[i].inRate / maxV) * (h - 6) - 2).toFixed(1);
+      const yOut = (h - (history[i].outRate / maxV) * (h - 6) - 2).toFixed(1);
+      inPts.push(x + ',' + yIn);
+      outPts.push(x + ',' + yOut);
+    }
+    inPoly.setAttribute('points', inPts.join(' '));
+    outPoly.setAttribute('points', outPts.join(' '));
+  }
+
+  function render(data) {
+    const srv = data.server || {};
+    const st = data.status || {};
+    const peers = data.peers || [];
+
+    if (!initializedInterval && srv.refresh_seconds > 0) {
+      initializedInterval = true;
+      const sel = document.getElementById('refreshSel');
+      const val = String(srv.refresh_seconds);
+      let matched = false;
+      for (const opt of sel.options) {
+        if (opt.value === val) { sel.value = val; matched = true; break; }
+      }
+      if (!matched) {
+        const opt = document.createElement('option');
+        opt.value = val; opt.textContent = val + 's';
+        sel.insertBefore(opt, sel.firstChild);
+        sel.value = val;
+      }
+      scheduleNext();
+    }
+
+    const title = srv.node_name ? 'TBR Server — ' + srv.node_name : 'TBR Server Status';
+    document.getElementById('nodeTitle').textContent = title;
+    document.title = title;
+    document.getElementById('rsPill').textContent = srv.standalone_mode
+      ? 'Standalone'
+      : 'RS ' + srv.data_shards + '+' + srv.parity_shards + ' · ' + fmtBytes(srv.piece_size_bytes) + '/pc';
+
+    const shortPeer = srv.peer_id ? srv.peer_id.slice(0, 16) + '…' : 'local';
+    document.getElementById('nodeMeta').textContent =
+      'PeerID: ' + shortPeer + '  |  Uptime: ' + fmtDuration(st.uptime_seconds) +
+      '  |  KeepLocal: ' + (srv.keep_local_copy ? 'yes' : 'no');
+
+    // Open shard card
+    const target = st.shard_target_bytes || 0;
+    const queued = st.queued_bytes || 0;
+    const pct = target > 0 ? Math.min(100, (queued / target) * 100) : 0;
+    document.getElementById('openPct').textContent = pct.toFixed(1) + '%';
+    document.getElementById('openBytes').textContent = fmtBytes(queued) + ' / ' + fmtBytes(target);
+    document.getElementById('openBar').style.width = pct.toFixed(1) + '%';
+    if (queued === 0) {
+      document.getElementById('autoSeal').textContent = 'No pending open shard data';
+    } else if (st.auto_seal_remaining_seconds > 0) {
+      document.getElementById('autoSeal').textContent =
+        'Auto-seal (' + (st.auto_seal_reason || 'timer') + ') in ' + fmtDuration(st.auto_seal_remaining_seconds);
+    } else {
+      document.getElementById('autoSeal').textContent = 'Waiting for full shard or manual --seal';
+    }
+
+    // Replication card
+    const total = st.total_shards || 0;
+    const full = st.fully_replicated_shards || 0;
+    const part = st.partially_replicated_shards || 0;
+    const unrep = st.unreplicated_shards || 0;
+    document.getElementById('repSummary').textContent = full + ' / ' + total + ' full';
+    const storageNeeded = st.storage_needed_bytes || 0;
+    const hostedText = 'Hosting ' + (st.hosted_peer_shards || 0) + ' peer pieces';
+    document.getElementById('hostedSummary').textContent = storageNeeded > 0
+      ? ('Storage needed: ' + fmtBytes(storageNeeded) + ' · ' + hostedText)
+      : hostedText;
+    document.getElementById('repFull').textContent = full;
+    document.getElementById('repPart').textContent = part;
+    document.getElementById('repUnrep').textContent = unrep;
+    if (total > 0) {
+      document.getElementById('repFullBar').style.width = ((full / total) * 100).toFixed(1) + '%';
+      document.getElementById('repPartBar').style.width = ((part / total) * 100).toFixed(1) + '%';
+      document.getElementById('repUnrepBar').style.width = ((unrep / total) * 100).toFixed(1) + '%';
+    } else {
+      document.getElementById('repFullBar').style.width = '0%';
+      document.getElementById('repPartBar').style.width = '0%';
+      document.getElementById('repUnrepBar').style.width = '0%';
+    }
+
+    // Swarm card
+    const trusted = st.trusted_peers || 0;
+    const req = st.required_peers || 0;
+    const peersNeeded = st.peers_needed || 0;
+    document.getElementById('peerSummary').textContent = req > 0 ? (trusted + ' / ' + req) : String(trusted);
+    document.getElementById('peerDetail').textContent = req > 0
+      ? (peersNeeded > 0 ? (peersNeeded + ' more peer' + (peersNeeded === 1 ? '' : 's') + ' needed for full RS') : 'Trusted peers (full RS capacity met)')
+      : 'Trusted peers';
+    const peerPct = req > 0 ? Math.min(100, (trusted / req) * 100) : (trusted > 0 ? 100 : 0);
+    document.getElementById('peerBar').style.width = peerPct.toFixed(1) + '%';
+    document.getElementById('adoptingCount').textContent = st.adopting_peers || 0;
+    document.getElementById('rejectedCount').textContent = st.rejected_peers || 0;
+    document.getElementById('blobCount').textContent = (data.total_blobs || 0).toLocaleString();
+
+    // Traffic totals & sparkline
+    let totIn = 0, totOut = 0;
+    for (const p of peers) {
+      totIn += p.inbound_bytes || 0;
+      totOut += p.outbound_bytes || 0;
+    }
+    const nowMs = Date.now();
+    if (prevSample && nowMs > prevSample.ts) {
+      const dt = (nowMs - prevSample.ts) / 1000;
+      const inRate = Math.max(0, (totIn - prevSample.inBytes) / dt);
+      const outRate = Math.max(0, (totOut - prevSample.outBytes) / dt);
+      history.push({ inRate, outRate });
+      if (history.length > MAX_POINTS) history.shift();
+      document.getElementById('rateText').textContent =
+        '↑ ' + fmtBytes(outRate) + '/s  ↓ ' + fmtBytes(inRate) + '/s';
+      drawSpark();
+    } else {
+      document.getElementById('rateText').textContent = 'Sampling…';
+    }
+    prevSample = { ts: nowMs, inBytes: totIn, outBytes: totOut };
+    document.getElementById('totalsText').textContent =
+      'Out: ' + fmtBytes(totOut) + ' · In: ' + fmtBytes(totIn);
+
+    // Peers table
+    document.getElementById('peerTableCount').textContent = peers.length;
+    const tbody = document.getElementById('peerRows');
+    if (peers.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="empty">No peers discovered or added yet.</td></tr>';
+    } else {
+      tbody.innerHTML = peers.map(function(p) {
+        const rtt = p.rtt_ms > 0 ? p.rtt_ms.toFixed(1) + ' ms' : '—';
+        let avail = '—';
+        if (p.available_storage_bytes < 0) {
+          avail = '<span class="pill err">FULL</span>';
+        } else if (p.available_storage_bytes > 0) {
+          avail = fmtBytes(p.available_storage_bytes);
+        }
+        let chal = '—';
+        if (p.integrity_attempts > 0) {
+          const rate = ((p.challenges_passed / p.integrity_attempts) * 100).toFixed(0);
+          chal = p.challenges_passed + '/' + p.integrity_attempts + ' (' + rate + '%)';
+        }
+        const src = p.is_manual ? 'manual' : (p.source || 'dht');
+        const note = p.rejection_reason || p.contact_info || '';
+        return '<tr>' +
+          '<td class="mono">#' + p.id + '</td>' +
+          '<td><span class="pill ' + statusClass(p.status) + '">' + esc(p.status) + '</span></td>' +
+          '<td>' + esc(src) + '</td>' +
+          '<td class="mono">' + esc(p.address) + '</td>' +
+          '<td class="mono">' + rtt + '</td>' +
+          '<td class="mono">' + avail + '</td>' +
+          '<td class="mono">' + fmtBytes(p.outbound_storage_size) + '</td>' +
+          '<td class="mono">' + fmtBytes(p.current_storage_size) + '</td>' +
+          '<td class="mono">' + chal + '</td>' +
+          '<td class="reason" title="' + esc(note) + '">' + esc(note) + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+
+    document.getElementById('lastUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    const pill = document.getElementById('connPill');
+    pill.className = 'pill ok';
+    document.getElementById('connText').textContent = 'Live';
+  }
+
+  async function poll() {
+    try {
+      const resp = await fetch('/api/status', { cache: 'no-store' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      render(data);
+    } catch (err) {
+      const pill = document.getElementById('connPill');
+      pill.className = 'pill err';
+      document.getElementById('connText').textContent = 'Offline (' + err.message + ')';
+    }
+  }
+
+  function scheduleNext() {
+    if (timer) { clearInterval(timer); timer = null; }
+    const sec = parseInt(document.getElementById('refreshSel').value, 10);
+    if (sec > 0) {
+      timer = setInterval(poll, sec * 1000);
+    }
+  }
+
+  document.getElementById('refreshSel').addEventListener('change', scheduleNext);
+  document.getElementById('refreshBtn').addEventListener('click', poll);
+
+  poll();
+  scheduleNext();
+})();
+</script>
+</body>
+</html>

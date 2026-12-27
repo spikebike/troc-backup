@@ -1,0 +1,53 @@
+# Self-contained interactive 5-peer demo with 3+1 Reed-Solomon erasure coding
+# and a live browser status dashboard on node p1.
+#
+# Run with:
+#   ./bin/swarmtest -config scenarios/demo_5peers_3plus1.yaml
+#
+# What happens:
+#   1. Spawns 5 mutually trusted TBR peers (p1..p5) on a local private DHT.
+#   2. Prints http://127.0.0.1:<port> for p1's live status dashboard and waits
+#      10 seconds so you can open it in your browser.
+#   3. Uploads 48 x 512 KiB files (24 MiB) per client, filling and sealing 3+1
+#      RS shards (4 MiB/piece = 12 MiB/shard) and distributing pieces across all
+#      4 remote peers while Proof-of-Storage challenges run live.
+#   4. Kills peer p5 and verifies 100% byte-for-byte 3-of-4 Reed-Solomon restore
+#      across all 4 surviving peers (p1..p4).
+name: "demo-5peers-3plus1"
+trusted_peers: 5
+untrusted_peers: 0
+files_per_client: 48
+file_size_bytes: 524288       # 512 KiB x 48 = 24 MiB/client (~2 full 12 MiB shards per peer)
+protocol_prefix: "/tbr-demo-5peers/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 3             # 3 data + 1 parity = 4 pieces/shard across the 4 other peers
+  parity_shards_k: 1
+  piece_size_bytes: 4194304    # 4 MiB/piece -> 12 MiB shard
+  challenges_per_piece: 8
+  keep_local_copy: false
+
+adoption:
+  enabled: false
+
+workers:
+  outbound_interval_seconds: 1
+  challenge_interval_seconds: 2
+  discovery_interval_seconds: 5
+  repair_interval_seconds: 15
+
+phases:
+  phase1_settle_timeout_seconds: 120
+  phase2_converge_timeout_seconds: 60
+  seal_after_backup: true
+  purge_local_before_restore: false
+  kill_peers_before_restore: 1
+  status_interval_seconds: 3
+  verbose_nodes: false
+
+status_web:
+  enabled: true
+  listen_address: "127.0.0.1:0"
+  refresh_seconds: 2
+  start_delay_seconds: 10
+  end_delay_seconds: 15
