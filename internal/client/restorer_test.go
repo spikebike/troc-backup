@@ -1551,3 +1551,143 @@ func TestSpecialPermissionBitsSetuidSetgidStickyAndChownGuard(t *testing.T) {
 		assertMode("foreign-uid-guard", filepath.Join(outForeign, "suid_4755.bin"), 0o0755)
 	}
 }
+
+func TestRestorerIncludeAndExcludeFiltersWithDirsAndHardlinks(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+
+	writeF := func(rel string, data string) string {
+		t.Helper()
+		full := filepath.Join(srcDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(data), 0644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+		return full
+	}
+
+	// Build a tree with globs, nested directories (including 0700 private dir and empty dir),
+	// and a 3-way hardlink group whose lexicographically FIRST link is an excluded *.iso!
+	firstISO := writeF("00_first.iso", "shared-hardlink-payload")
+	if err := os.Link(firstISO, filepath.Join(srcDir, "keep_link_1.dat")); err != nil {
+		t.Fatalf("link 1: %v", err)
+	}
+	if err := os.Link(firstISO, filepath.Join(srcDir, "keep_link_2.dat")); err != nil {
+		t.Fatalf("link 2: %v", err)
+	}
+
+	writeF("root_note.pdf", "root-pdf")
+	writeF("docs/2026/tax.pdf", "tax-2026-pdf")
+	writeF("docs/readme.md", "docs-readme")
+	writeF("docs/scratch.tmp", "docs-tmp")
+	writeF("web/node_modules/pkg/index.js", "bundled-js")
+	writeF("trash/old.iso", "trash-iso")
+
+	if err := os.Chmod(filepath.Join(srcDir, "docs", "2026"), 0700); err != nil {
+		t.Fatalf("chmod docs/2026: %v", err)
+	}
+	emptyKeep := filepath.Join(srcDir, "empty_keep_0700")
+	if err := os.MkdirAll(emptyKeep, 0700); err != nil {
+		t.Fatalf("mkdir empty_keep_0700: %v", err)
+	}
+	if err := os.Chmod(emptyKeep, 0700); err != nil {
+		t.Fatalf("chmod empty_keep_0700: %v", err)
+	}
+
+	key := bytes.Repeat([]byte{0x88}, 32)
+	database, err := clientdb.InitClientDB(filepath.Join(tmp, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+	rpc := newMemBlobRPC()
+
+	runTestBackupCycle(t, database, rpc, key, srcDir, 64*1024, 1, true)
+
+	// 1. Exclude-only restore (--exclude '*.iso' --exclude '**/node_modules' --exclude 'trash'):
+	//    - 00_first.iso, web/node_modules/, and trash/ are absent (no empty dir shells!)
+	//    - keep_link_1.dat and keep_link_2.dat are promoted & linked together (nlink == 2)
+	//    - empty_keep_0700 is restored with mode 0700
+	outExcl := filepath.Join(tmp, "out_excl")
+	rExcl := NewRestorer(database, rpc, key, outExcl, false)
+	rExcl.SetExcludes([]string{"*.iso", "**/node_modules", "trash"})
+	if err := rExcl.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore exclude-only: %v", err)
+	}
+	for _, absent := range []string{"00_first.iso", "web/node_modules", "trash"} {
+		if _, err := os.Lstat(filepath.Join(outExcl, absent)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s excluded from restore, stat err=%v", absent, err)
+		}
+	}
+	fi1, err := os.Lstat(filepath.Join(outExcl, "keep_link_1.dat"))
+	if err != nil {
+		t.Fatalf("lstat keep_link_1.dat: %v", err)
+	}
+	fi2, err := os.Lstat(filepath.Join(outExcl, "keep_link_2.dat"))
+	if err != nil {
+		t.Fatalf("lstat keep_link_2.dat: %v", err)
+	}
+	_, ino1, nlink1 := extractDevInoNlink(fi1)
+	_, ino2, _ := extractDevInoNlink(fi2)
+	if ino1 == 0 || ino1 != ino2 || nlink1 != 2 {
+		t.Fatalf("expected remaining hardlinks to share inode with nlink=2 (ino1=%d ino2=%d nlink=%d)", ino1, ino2, nlink1)
+	}
+	fiEmpty, err := os.Lstat(filepath.Join(outExcl, "empty_keep_0700"))
+	if err != nil || !fiEmpty.IsDir() || fiEmpty.Mode().Perm() != 0700 {
+		t.Fatalf("expected empty_keep_0700 restored with 0700, info=%v err=%v", fiEmpty, err)
+	}
+
+	// 2. Include-only restore (--include '*.pdf'):
+	//    - ONLY root_note.pdf and docs/2026/tax.pdf are restored
+	//    - Ancestor docs/2026 still receives its recorded 0700 mode
+	//    - Unrelated directories (empty_keep_0700, web, trash) are NOT created!
+	outIncl := filepath.Join(tmp, "out_incl")
+	rIncl := NewRestorer(database, rpc, key, outIncl, false)
+	rIncl.SetIncludes([]string{"*.pdf"})
+	if err := rIncl.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore include-only: %v", err)
+	}
+	for _, present := range []string{"root_note.pdf", "docs/2026/tax.pdf"} {
+		if _, err := os.Lstat(filepath.Join(outIncl, present)); err != nil {
+			t.Fatalf("expected %s restored under --include '*.pdf': %v", present, err)
+		}
+	}
+	for _, absent := range []string{"docs/readme.md", "keep_link_1.dat", "empty_keep_0700", "web", "trash"} {
+		if _, err := os.Lstat(filepath.Join(outIncl, absent)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s omitted under --include '*.pdf', err=%v", absent, err)
+		}
+	}
+	fiDocs2026, err := os.Lstat(filepath.Join(outIncl, "docs", "2026"))
+	if err != nil || fiDocs2026.Mode().Perm() != 0700 {
+		t.Fatalf("expected ancestor dir docs/2026 to preserve 0700 mode, info=%v err=%v", fiDocs2026, err)
+	}
+
+	// 3. Combined --include 'docs' --exclude '*.tmp' (excludes override includes).
+	outCombo := filepath.Join(tmp, "out_combo")
+	rCombo := NewRestorer(database, rpc, key, outCombo, false)
+	rCombo.SetIncludes([]string{"docs"})
+	rCombo.SetExcludes([]string{"*.tmp"})
+	if err := rCombo.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("Restore include+exclude: %v", err)
+	}
+	for _, present := range []string{"docs/2026/tax.pdf", "docs/readme.md"} {
+		if _, err := os.Lstat(filepath.Join(outCombo, present)); err != nil {
+			t.Fatalf("expected %s restored: %v", present, err)
+		}
+	}
+	for _, absent := range []string{"docs/scratch.tmp", "root_note.pdf", "empty_keep_0700"} {
+		if _, err := os.Lstat(filepath.Join(outCombo, absent)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s omitted: %v", absent, err)
+		}
+	}
+
+	// 4. Zero-match filter returns a descriptive error.
+	rNone := NewRestorer(database, rpc, key, filepath.Join(tmp, "out_none"), false)
+	rNone.SetIncludes([]string{"*.does_not_exist"})
+	if err := rNone.Restore(ctx, srcDir, 0); err == nil || !strings.Contains(err.Error(), "include/exclude filters") {
+		t.Fatalf("expected zero-match filter error, got: %v", err)
+	}
+}

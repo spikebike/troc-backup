@@ -1358,32 +1358,47 @@ func main() {
 		restoreCmd := flag.NewFlagSet("restore", flag.ExitOnError)
 		backupIDPtr := restoreCmd.Int64("b", 0, "Specify a backup ID to restore from (defaults to newest)")
 		preserveSuidPtr := restoreCmd.Bool("preserve-suid", false, "Restore setuid/setgid bits on regular files when running as non-root (root restores preserve them automatically when chown succeeds)")
+		var restoreExcludes stringSliceFlag
+		var restoreIncludes stringSliceFlag
+		restoreCmd.Var(&restoreExcludes, "exclude", "Exclude matching paths or globs from restore (repeatable; e.g. '*.iso', '**/node_modules')")
+		restoreCmd.Var(&restoreIncludes, "include", "Include only matching paths or globs in restore (repeatable; excludes take precedence)")
 		parsedArgs, _ := parseSubcommandFlags(restoreCmd, args[1:])
 		if len(parsedArgs) < 1 {
-			log.Fatalf("Usage: client restore [-b backup_id] [--preserve-suid] <file or dir> [destination_dir]")
+			log.Fatalf("Usage: client restore [-b backup_id] [--preserve-suid] [--include pattern] [--exclude pattern] <file or dir> [destination_dir]")
 		}
 
-		target := parsedArgs[0]
+		target := expandHomePath(parsedArgs[0])
 		targetBackupID := *backupIDPtr
 
 		restoreDir := "restored_files"
 		if len(parsedArgs) >= 2 {
-			restoreDir = parsedArgs[1]
+			restoreDir = expandHomePath(parsedArgs[1])
 		}
 		if err := os.MkdirAll(restoreDir, 0755); err != nil {
 			log.Fatalf("Failed to create restore directory: %v", err)
-		}
-
-		restorer := client.NewRestorer(database, rpcClient, dataKey, restoreDir, verbose)
-		restorer.SetPreserveSetuid(*preserveSuidPtr)
-		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
-			restorer.SetMaxChunkBytes(uint64(cfg.Crypto.BlockSizeBytes))
 		}
 
 		ctx := context.Background()
 		absTarget, err := filepath.Abs(target)
 		if err != nil {
 			log.Fatalf("Failed to resolve absolute path for %s: %v", target, err)
+		}
+
+		var expandedExcludes []string
+		for _, p := range restoreExcludes {
+			expandedExcludes = append(expandedExcludes, expandHomePath(p))
+		}
+		var expandedIncludes []string
+		for _, p := range restoreIncludes {
+			expandedIncludes = append(expandedIncludes, expandHomePath(p))
+		}
+
+		restorer := client.NewRestorer(database, rpcClient, dataKey, restoreDir, verbose)
+		restorer.SetPreserveSetuid(*preserveSuidPtr)
+		restorer.SetExcludes(resolveExcludesForRoot(absTarget, expandedExcludes))
+		restorer.SetIncludes(resolveExcludesForRoot(absTarget, expandedIncludes))
+		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
+			restorer.SetMaxChunkBytes(uint64(cfg.Crypto.BlockSizeBytes))
 		}
 
 		err = restorer.Restore(ctx, absTarget, targetBackupID)
@@ -2559,10 +2574,13 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  client check --read-data       # full end-to-end cryptographic verification of all chunks")
 		return true
 	case "restore":
-		fmt.Println("Usage: client [global options] restore [-b backup_id] <file_or_dir> [destination_dir]")
+		fmt.Println("Usage: client [global options] restore [-b backup_id] [--preserve-suid] [--include pattern] [--exclude pattern] <file_or_dir> [destination_dir]")
 		fmt.Println("\nDownload, decrypt, and restore a file or directory from the server.")
 		fmt.Println("\nOptions:")
-		fmt.Println("  -b int    Backup ID to restore from (0 = newest)")
+		fmt.Println("  -b int             Backup ID to restore from (0 = newest)")
+		fmt.Println("  --preserve-suid    Restore setuid/setgid bits on regular files when running as non-root")
+		fmt.Println("  --include string   Include only matching paths or globs (repeatable; e.g. '*.pdf', 'docs', '**/src/*.go')")
+		fmt.Println("  --exclude string   Exclude matching paths or globs (repeatable; e.g. '*.iso', '**/node_modules'; takes precedence over --include)")
 		return true
 	case "history":
 		fmt.Println("Usage: client [global options] history <file> [file2 ...]")

@@ -51,9 +51,11 @@ type Restorer struct {
 	Key            []byte
 	OutputDir      string
 	Verbose        bool
-	NumWorkers     int    // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
-	MaxChunkBytes  uint64 // Per-chunk decompression cap (0 defaults to DefaultMaxDecompressedChunkBytes)
-	PreserveSetuid bool   // Allow restoring file setuid/setgid bits as non-root when ownership matches
+	NumWorkers     int      // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
+	MaxChunkBytes  uint64   // Per-chunk decompression cap (0 defaults to DefaultMaxDecompressedChunkBytes)
+	PreserveSetuid bool     // Allow restoring file setuid/setgid bits as non-root when ownership matches
+	Excludes       []string // Optional exclude patterns/paths (excludes always win over includes)
+	Includes       []string // Optional include patterns/paths (when non-empty, only matching paths are restored)
 
 	encOnce   sync.Once
 	encryptor *crypto.ChunkEncryptor
@@ -66,6 +68,74 @@ type Restorer struct {
 // ownership matches).
 func (r *Restorer) SetPreserveSetuid(preserve bool) {
 	r.PreserveSetuid = preserve
+}
+
+// SetExcludes configures exclude glob/path patterns for Restore.
+func (r *Restorer) SetExcludes(patterns []string) {
+	r.Excludes = append([]string(nil), patterns...)
+}
+
+// SetIncludes configures include glob/path patterns for Restore.
+func (r *Restorer) SetIncludes(patterns []string) {
+	r.Includes = append([]string(nil), patterns...)
+}
+
+// NormalizePatternsForRoot normalizes include/exclude patterns against baseRoot:
+//   - Floating globs ("**/...", "**", or basename globs without "/" like "*.iso") stay unanchored
+//   - Absolute paths/globs stay cleaned as-is
+//   - Relative paths/globs (e.g. "docs", "sub/*.txt") are anchored under baseRoot
+func NormalizePatternsForRoot(baseRoot string, rawPatterns []string) []string {
+	if len(rawPatterns) == 0 {
+		return nil
+	}
+	cleanBase := filepath.Clean(baseRoot)
+	seen := make(map[string]struct{}, len(rawPatterns))
+	out := make([]string, 0, len(rawPatterns))
+	for _, raw := range rawPatterns {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := filepath.ToSlash(trimmed)
+		isFloating := norm == "**" || strings.HasPrefix(norm, "**/") || (HasGlobMeta(norm) && !strings.Contains(norm, "/"))
+		var resolved string
+		switch {
+		case isFloating:
+			resolved = norm
+		case filepath.IsAbs(trimmed):
+			resolved = filepath.Clean(trimmed)
+		default:
+			resolved = filepath.Clean(filepath.Join(cleanBase, trimmed))
+		}
+		if _, dup := seen[resolved]; !dup {
+			seen[resolved] = struct{}{}
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+func matchesAnyRestorePattern(fullPath string, patterns []string) bool {
+	for _, p := range patterns {
+		if MatchExcludePattern(fullPath, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Restorer) activeFilters(baseRoot string) (includes []string, excludes []string) {
+	return NormalizePatternsForRoot(baseRoot, r.Includes), NormalizePatternsForRoot(baseRoot, r.Excludes)
+}
+
+func shouldRestoreFilteredFile(fullPath string, includes, excludes []string) bool {
+	if matchesAnyRestorePattern(fullPath, excludes) {
+		return false
+	}
+	if len(includes) == 0 {
+		return true
+	}
+	return matchesAnyRestorePattern(fullPath, includes)
 }
 
 // SetWorkers configures the number of concurrent file workers used by Restore.
@@ -283,11 +353,17 @@ type hardlinkRestorePeer struct {
 // and restores all matching directories (including empty directories), files, and
 // hardlink groups using a two-phase bottom-up directory metadata pass.
 func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupID int64) error {
-	dirPath := filepath.Dir(targetPath)
-	fileName := filepath.Base(targetPath)
+	cleanTarget := filepath.Clean(targetPath)
+	dirPath := filepath.Dir(cleanTarget)
+	fileName := filepath.Base(cleanTarget)
+	includes, excludes := r.activeFilters(cleanTarget)
+	hasFilters := len(includes) > 0 || len(excludes) > 0
 
 	count, err := CheckRestorableFile(r.DB, ctx, dirPath, fileName, targetBackupID)
 	if err == nil && count > 0 {
+		if hasFilters && !shouldRestoreFilteredFile(cleanTarget, includes, excludes) {
+			return fmt.Errorf("no files matched %s after applying include/exclude filters", targetPath)
+		}
 		return r.RestoreFile(ctx, targetPath, targetBackupID, targetPath)
 	}
 
@@ -302,6 +378,53 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	}
 	if len(restorableEntries) == 0 && len(dirsToRestore) == 0 {
 		return fmt.Errorf("no files found matching %s", targetPath)
+	}
+
+	if hasFilters {
+		filteredFiles := make([]RestorableFileEntry, 0, len(restorableEntries))
+		keptAncestorDirs := make(map[string]bool)
+		for _, entry := range restorableEntries {
+			if !shouldRestoreFilteredFile(entry.FullPath, includes, excludes) {
+				continue
+			}
+			filteredFiles = append(filteredFiles, entry)
+			// Mark ancestor directories up to cleanTarget so parent directories of
+			// included files still receive their recorded permissions and mtimes
+			// without creating unrelated empty directories across the backup tree.
+			cur := filepath.Clean(filepath.Dir(entry.FullPath))
+			for {
+				if keptAncestorDirs[cur] {
+					break
+				}
+				keptAncestorDirs[cur] = true
+				if cur == cleanTarget {
+					break
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+		}
+
+		filteredDirs := make([]RestorableDirMeta, 0, len(dirsToRestore))
+		for _, dm := range dirsToRestore {
+			cleanDir := filepath.Clean(dm.FullPath)
+			if matchesAnyRestorePattern(cleanDir, excludes) {
+				continue
+			}
+			if len(includes) > 0 && !keptAncestorDirs[cleanDir] && !matchesAnyRestorePattern(cleanDir, includes) {
+				continue
+			}
+			filteredDirs = append(filteredDirs, dm)
+		}
+
+		restorableEntries = filteredFiles
+		dirsToRestore = filteredDirs
+		if len(restorableEntries) == 0 && len(dirsToRestore) == 0 {
+			return fmt.Errorf("no files matched %s after applying include/exclude filters", targetPath)
+		}
 	}
 
 	// Partition restorableEntries so each multi-linked (dev, inode) group is
@@ -335,7 +458,6 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	// owner-writable 0700 permissions so private directories (e.g. 0700 ~/.ssh) are
 	// never briefly world-readable and read-only directories (e.g. 0500) accept
 	// their restored child entries during Phase 1b.
-	cleanTarget := filepath.Clean(targetPath)
 	cleanOutput := filepath.Clean(r.OutputDir)
 	resolvedDirs := make([]resolvedRestoreDir, 0, len(dirsToRestore))
 	for _, d := range dirsToRestore {
