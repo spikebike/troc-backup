@@ -143,7 +143,7 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 		if err != nil {
 			absDB = filepath.Clean(opts.ExcludeSQLiteDB)
 		}
-		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
 			excludedSet[absDB+suffix] = struct{}{}
 		}
 	}

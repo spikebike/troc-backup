@@ -212,6 +212,7 @@ func main() {
 	flag.Var(&v, "v", "Verbose output: print once-a-minute progress totals during backup (use -vv or -v -v for per-file logging)")
 	flag.Var(verbosityDouble{&v}, "vv", "Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)")
 	dbPath := flag.String("db", "backup.db", "Path to the local SQLite database")
+	waitLockFlag := flag.Duration("wait-lock", 0, "Maximum time to wait for an active backup/prune/reset lock on backup.db (e.g. 5m, 30s; 0 = fail immediately)")
 	flag.Usage = printTopUsage
 	flag.Parse()
 
@@ -406,6 +407,22 @@ func main() {
 		checkShowAll = *vPtr
 	}
 
+	effectiveWaitLock := *waitLockFlag
+	isPruneDryRun := false
+	if isPruneCmd {
+		for _, a := range args[1:] {
+			if a == "--dry-run" || a == "-dry-run" {
+				isPruneDryRun = true
+			}
+		}
+	}
+	if isResetCmd {
+		resetFS := flag.NewFlagSet("reset", flag.ExitOnError)
+		resetWait := resetFS.Duration("wait-lock", effectiveWaitLock, "Maximum time to wait for an active backup.db lock (e.g. 5m, 30s)")
+		_, _ = parseSubcommandFlags(resetFS, args[1:])
+		effectiveWaitLock = *resetWait
+	}
+
 	var backupSources []config.BackupSource
 	isBackupListCmd := false
 	isBackupDryRun := false
@@ -416,6 +433,7 @@ func main() {
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
 		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
+		backupWaitLock := backupFS.Duration("wait-lock", effectiveWaitLock, "Maximum time to wait for an active backup.db lock (e.g. 10m, 30s; 0 = fail immediately)")
 		backupFS.BoolVar(&cliOneFileSystem, "x", false, "Do not cross filesystem mount boundaries (same as --one-file-system)")
 		backupFS.BoolVar(&cliOneFileSystem, "one-file-system", false, "Do not cross filesystem mount boundaries (-x)")
 		var cliExcludes stringSliceFlag
@@ -427,6 +445,7 @@ func main() {
 		extraVerbose = v > 1
 		isBackupDryRun = *dryRunFlag
 		isBackupSeal = *sealFlag
+		effectiveWaitLock = *backupWaitLock
 
 		// Pre-resolve configured backup_directories so explicit CLI dirs also inherit
 		// matching client.yaml excludes and per-directory one_file_system settings.
@@ -517,6 +536,40 @@ func main() {
 			}
 			log.Printf("Backup directories: %s", strings.Join(paths, ", "))
 		}
+	}
+
+	if isPruneCmd {
+		for i, a := range args[1:] {
+			if a == "--wait-lock" || a == "-wait-lock" {
+				if i+2 < len(args) {
+					if d, dErr := time.ParseDuration(args[i+2]); dErr == nil {
+						effectiveWaitLock = d
+					}
+				}
+			} else if strings.HasPrefix(a, "--wait-lock=") || strings.HasPrefix(a, "-wait-lock=") {
+				if idx := strings.IndexByte(a, '='); idx >= 0 {
+					if d, dErr := time.ParseDuration(a[idx+1:]); dErr == nil {
+						effectiveWaitLock = d
+					}
+				}
+			}
+		}
+	}
+
+	// Acquire an exclusive kernel flock (<sqlite_path>.lock) before opening or mutating
+	// backup.db on write commands (backup, prune, reset) so overlapping cron/systemd runs
+	// exit cleanly instead of racing on backup.db, while read-only commands stay non-blocking.
+	needsExclusiveRunLock := (isBackupCmd && !isBackupListCmd && !isBackupDryRun) ||
+		(isPruneCmd && !isPruneDryRun) ||
+		isResetCmd
+	if needsExclusiveRunLock {
+		runLock, lockErr := client.AcquireRunLock(context.Background(), actualDBPath, command, effectiveWaitLock)
+		if lockErr != nil {
+			log.Fatalf("Lock error: %v", lockErr)
+		}
+		defer func() {
+			_ = runLock.Release()
+		}()
 	}
 
 	// Initialize the local SQLite database
@@ -2174,6 +2227,7 @@ func runPrune(ctx context.Context, subArgs []string, cfg *config.ClientConfig, d
 	keepMonthlyFlag := fs.Int("keep-monthly", -1, "Keep 1 version/month for the last N months with changes")
 	keepYearlyFlag := fs.Int("keep-yearly", -1, "Keep 1 version/year for the last N years with changes")
 	keepDeletedDaysFlag := fs.Int("keep-deleted-days", -1, "Days to retain deleted files before expiring them (0 = keep forever)")
+	_ = fs.Duration("wait-lock", 0, "Maximum time to wait for an active backup.db lock (e.g. 5m, 30s)")
 	_, _ = parseSubcommandFlags(fs, subArgs)
 
 	policy := client.RetentionPolicyFromConfig(cfg)

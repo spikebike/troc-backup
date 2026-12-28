@@ -14,6 +14,7 @@ Options:
   -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
   -v                     Verbose output: once-a-minute backup progress totals (use -vv or -v -v for per-file logging)
   -vv                    Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)
+  -wait-lock duration    Maximum time to wait for an active backup/prune/reset lock on backup.db (e.g. 5m, 30s; default 0 = fail immediately)
   -fake-upload           Simulate upload without connecting to server
 ```
 
@@ -88,12 +89,14 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 
 ### backup
 ```
-client backup [-v|-vv] [-x|--one-file-system] [--exclude path] <dir1> [dir2] ...
+client backup [-v|-vv] [-x|--one-file-system] [--wait-lock 5m] [--exclude path] <dir1> [dir2] ...
 client backup --seal [dir1 dir2 ...]
 client backup --dry-run [-x|--one-file-system] [dir1 dir2 ...]
 client backup --list
 ```
-Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
+Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. Mutating runs (`backup`, `prune`, and `reset`) acquire an exclusive kernel `flock(2)` on `<sqlite_path>.lock` (mode `0600`) so overlapping `cron` / `systemd` triggers never collide on `backup.db` (if a process crashes or is killed, the kernel releases the lock automatically, while read-only commands such as `ls`, `diff`, `history`, `churn`, `verify`, `check`, `--dry-run`, and `--list` remain non-blocking). At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
+
+- `--wait-lock <duration>` (e.g. `5m`, `30s`): wait up to `<duration>` for another active `backup`/`prune`/`reset` process to finish instead of exiting immediately (default `0`).
 
 - `-x`, `--one-file-system`: stay on each backup root's filesystem (`st_dev`) and skip subdirectories or bind-mounted files located on different mounted filesystems (e.g. `/proc`, `/sys`, `/dev`, `/run`, NFS/SMB mounts, USB drives, or separate partitions unless also passed explicitly as a backup root). Overrides `one_file_system` in `client.yaml` for this run; skipped mountpoints are preserved in `backup.db` rather than marked deleted.
 - `--exclude <pattern>`: exclude a path or glob pattern (repeatable, e.g., `client backup ~ --exclude ~/models --exclude '**/.cache' --exclude '*.tmp'`). Supports `~`, absolute paths, root-relative paths, basename globs (`*.tmp`), and recursive `**` globs (`**/CacheStorage`, `**/storage/default/*/cache`). Explicit CLI directories also automatically inherit global `excludes:`, matching per-directory `excludes:`, and per-directory `one_file_system:` settings configured in `client.yaml`.

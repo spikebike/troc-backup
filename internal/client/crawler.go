@@ -269,6 +269,7 @@ func (c *Crawler) ExcludeSQLiteDB(dbPath string) {
 		absPath+"-wal",
 		absPath+"-shm",
 		absPath+"-journal",
+		absPath+".lock",
 	)
 }
 
