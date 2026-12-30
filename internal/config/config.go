@@ -13,6 +13,21 @@ type BackupSource struct {
 	OneFileSystem *bool    `yaml:"one_file_system,omitempty"` // Optional per-directory mount-boundary override
 }
 
+// HooksConfig configures shell commands executed around `client backup`.
+type HooksConfig struct {
+	PreBackup          []string `yaml:"pre_backup,omitempty"`            // Commands run sequentially before crawling starts
+	PostBackup         []string `yaml:"post_backup,omitempty"`           // Commands run sequentially after a clean backup completes
+	OnError            []string `yaml:"on_error,omitempty"`              // Commands run when pre_backup, the backup pipeline, or post_backup fails
+	Finally            []string `yaml:"finally,omitempty"`               // Commands always run at the end once pre_backup starts (cleanup)
+	Timeout            string   `yaml:"timeout,omitempty"`               // Per-hook command timeout (e.g. "30m", "1h"; default "1h"; "0" = unlimited)
+	ContinueOnPreError bool     `yaml:"continue_on_pre_error,omitempty"` // If true, log pre_backup failures and continue instead of aborting
+}
+
+// HasAny reports whether at least one hook command is configured.
+func (h HooksConfig) HasAny() bool {
+	return len(h.PreBackup) > 0 || len(h.PostBackup) > 0 || len(h.OnError) > 0 || len(h.Finally) > 0
+}
+
 // ClientConfig represents the configuration for the trusted client node.
 type ClientConfig struct {
 	Mnemonic string `yaml:"mnemonic,omitempty"`  // 24-word recovery phrase (standalone client)
@@ -60,6 +75,7 @@ type ClientConfig struct {
 	ExcludeCaches     *bool          `yaml:"exclude_caches,omitempty"`  // Default true: skip directories containing CACHEDIR.TAG or .nobackup
 	OneFileSystem     bool           `yaml:"one_file_system,omitempty"` // Default false: stay on each backup root's filesystem (-x / --one-file-system)
 	Excludes          []string       `yaml:"excludes,omitempty"`        // Global exclude patterns/paths (supports ~ and ** globs, e.g. "**/.cache")
+	Hooks             HooksConfig    `yaml:"hooks,omitempty"`           // Optional pre/post/on_error/finally shell hooks for `client backup`
 	BackupDirectories []BackupSource `yaml:"backup_directories"`
 }
 

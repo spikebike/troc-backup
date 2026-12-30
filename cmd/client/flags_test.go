@@ -488,3 +488,133 @@ func TestMountCLIFlagsAndValidation(t *testing.T) {
 		t.Fatalf("expected missing mountpoint error (code=%d):\n%s", code, out)
 	}
 }
+
+func TestBackupHooksCLIE2E(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("mkdir srcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "existing.txt"), []byte("hello"), 0644); err != nil {
+		t.Fatalf("write existing.txt: %v", err)
+	}
+
+	mnemonic, err := crypto.GenerateMnemonic()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic: %v", err)
+	}
+
+	preGenerated := filepath.Join(srcDir, "generated_by_pre_hook.txt")
+	postMarker := filepath.Join(tmp, "post.txt")
+	errMarker := filepath.Join(tmp, "err.txt")
+	finMarker := filepath.Join(tmp, "fin.txt")
+
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	dbPath := filepath.Join(tmp, "backup.db")
+	cfgYAML := "mnemonic: \"" + mnemonic + "\"\n" +
+		"host_name: \"hook-host\"\n" +
+		"hooks:\n" +
+		"  timeout: \"30s\"\n" +
+		"  pre_backup:\n" +
+		"    - 'printf \"from-pre-hook\" > \"" + preGenerated + "\"'\n" +
+		"  post_backup:\n" +
+		"    - 'printf \"%s:%s:%s\" \"$TBR_BACKUP_ID\" \"$TBR_BACKUP_STATUS\" \"$TBR_FILES_CHANGED\" > \"" + postMarker + "\"'\n" +
+		"  on_error:\n" +
+		"    - 'printf \"%s\" \"$TBR_HOOK_ERROR\" > \"" + errMarker + "\"'\n" +
+		"  finally:\n" +
+		"    - 'rm -f \"" + preGenerated + "\" && printf \"cleaned:%s\" \"$TBR_BACKUP_STATUS\" > \"" + finMarker + "\"'\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
+		t.Fatalf("write client.yaml: %v", err)
+	}
+
+	// 1. Happy path: pre_backup creates file before crawl, post_backup records metrics, finally removes temp file.
+	out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", srcDir)
+	if code != 0 {
+		t.Fatalf("backup with hooks failed (code=%d):\n%s", code, out)
+	}
+	if _, err := os.Stat(preGenerated); !os.IsNotExist(err) {
+		t.Fatalf("expected finally hook to remove %s", preGenerated)
+	}
+	postBytes, err := os.ReadFile(postMarker)
+	if err != nil {
+		t.Fatalf("expected post_backup marker: %v", err)
+	}
+	if got := string(postBytes); got != "1:completed:2" {
+		t.Fatalf("post_backup marker = %q, want %q", got, "1:completed:2")
+	}
+	if _, err := os.Stat(errMarker); !os.IsNotExist(err) {
+		t.Fatalf("on_error should not have run on clean backup")
+	}
+	finBytes, err := os.ReadFile(finMarker)
+	if err != nil || string(finBytes) != "cleaned:completed" {
+		t.Fatalf("finally marker = %q, err=%v", string(finBytes), err)
+	}
+
+	// Confirm the file created by pre_backup was actually backed up into backup.db!
+	lsOut, lsCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "ls")
+	if lsCode != 0 || !strings.Contains(lsOut, "generated_by_pre_hook.txt") {
+		t.Fatalf("expected backup.db to contain pre-hook generated file (code=%d):\n%s", lsCode, lsOut)
+	}
+
+	// 2. --dry-run and --no-hooks must skip all hooks.
+	_ = os.Remove(postMarker)
+	_ = os.Remove(finMarker)
+	dryOut, dryCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", "--dry-run", srcDir)
+	if dryCode != 0 || !strings.Contains(dryOut, "Dry-run: skipping") {
+		t.Fatalf("expected --dry-run to skip hooks (code=%d):\n%s", dryCode, dryOut)
+	}
+	if _, err := os.Stat(postMarker); !os.IsNotExist(err) {
+		t.Fatalf("post_backup should not run during --dry-run")
+	}
+
+	noHookOut, noHookCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", "--no-hooks", srcDir)
+	if noHookCode != 0 {
+		t.Fatalf("--no-hooks backup failed (code=%d):\n%s", noHookCode, noHookOut)
+	}
+	if _, err := os.Stat(postMarker); !os.IsNotExist(err) {
+		t.Fatalf("post_backup should not run when --no-hooks is passed")
+	}
+
+	// 3. Failing --pre-hook aborts backup before creating a backup row, runs on_error & finally, skips post_backup.
+	db2Path := filepath.Join(tmp, "backup_fail.db")
+	failPost := filepath.Join(tmp, "fail_post.txt")
+	failErr := filepath.Join(tmp, "fail_err.txt")
+	failFin := filepath.Join(tmp, "fail_fin.txt")
+	cleanCfg := filepath.Join(tmp, "clean.yaml")
+	if err := os.WriteFile(cleanCfg, []byte("mnemonic: \""+mnemonic+"\"\n"), 0600); err != nil {
+		t.Fatalf("write clean.yaml: %v", err)
+	}
+	failOut, failCode := runCLISubprocess(t,
+		"-config", cleanCfg, "-db", db2Path, "-fake-upload", "backup",
+		"--pre-hook", "exit 7",
+		"--post-hook", "echo nope > "+failPost,
+		"--on-error-hook", "printf err:%s \"$TBR_BACKUP_STATUS\" > "+failErr,
+		"--finally-hook", "printf fin:%s \"$TBR_BACKUP_STATUS\" > "+failFin,
+		srcDir,
+	)
+	if failCode == 0 {
+		t.Fatalf("expected failing --pre-hook to exit non-zero:\n%s", failOut)
+	}
+	if _, err := os.Stat(failPost); !os.IsNotExist(err) {
+		t.Fatalf("post_backup should not run when pre_backup fails")
+	}
+	if b, err := os.ReadFile(failErr); err != nil || string(b) != "err:failed" {
+		t.Fatalf("on_error marker = %q, err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(failFin); err != nil || string(b) != "fin:failed" {
+		t.Fatalf("finally marker = %q, err=%v", string(b), err)
+	}
+	// Verify zero backups were recorded in db2Path.
+	db2, err := db.InitClientDB(db2Path)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+	var backupCount int
+	if err := db2.QueryRow("SELECT COUNT(*) FROM backups").Scan(&backupCount); err != nil {
+		t.Fatalf("count backups: %v", err)
+	}
+	if backupCount != 0 {
+		t.Fatalf("expected 0 backup rows after aborted pre-hook, got %d", backupCount)
+	}
+}

@@ -466,6 +466,7 @@ func main() {
 	}
 
 	var backupSources []config.BackupSource
+	var backupHookRunner *client.HookRunner
 	isBackupListCmd := false
 	isBackupDryRun := false
 	isBackupSeal := false
@@ -480,6 +481,15 @@ func main() {
 		backupFS.BoolVar(&cliOneFileSystem, "one-file-system", false, "Do not cross filesystem mount boundaries (-x)")
 		var cliExcludes stringSliceFlag
 		backupFS.Var(&cliExcludes, "exclude", "Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
+		var cliPreHooks stringSliceFlag
+		var cliPostHooks stringSliceFlag
+		var cliOnErrorHooks stringSliceFlag
+		var cliFinallyHooks stringSliceFlag
+		backupFS.Var(&cliPreHooks, "pre-hook", "Shell command to run before backup starts (repeatable; runs after pre_backup hooks in client.yaml)")
+		backupFS.Var(&cliPostHooks, "post-hook", "Shell command to run after a clean backup completes (repeatable; runs after post_backup hooks in client.yaml)")
+		backupFS.Var(&cliOnErrorHooks, "on-error-hook", "Shell command to run if pre-hook, backup, or post-hook fails (repeatable)")
+		backupFS.Var(&cliFinallyHooks, "finally-hook", "Shell command to always run at the end of backup once pre-hooks start (repeatable; e.g. cleanup)")
+		noHooksFlag := backupFS.Bool("no-hooks", false, "Skip all configured pre/post/on_error/finally backup hooks for this run")
 		backupFS.Var(&v, "v", "Print once-a-minute progress totals (use -vv or -v -v for per-file logging)")
 		backupFS.Var(verbosityDouble{&v}, "vv", "Extra verbose per-file and per-batch logging (same as -v -v)")
 		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
@@ -488,6 +498,15 @@ func main() {
 		isBackupDryRun = *dryRunFlag
 		isBackupSeal = *sealFlag
 		effectiveWaitLock = *backupWaitLock
+
+		effectiveHooks := client.MergeBackupHooks(cfg.Hooks, cliPreHooks, cliPostHooks, cliOnErrorHooks, cliFinallyHooks, *noHooksFlag)
+		if !*listFlag && effectiveHooks.HasAny() {
+			var hErr error
+			backupHookRunner, hErr = client.NewHookRunner(effectiveHooks, os.Stderr, verbose)
+			if hErr != nil {
+				log.Fatalf("Invalid hook configuration: %v", hErr)
+			}
+		}
 
 		// Pre-resolve configured backup_directories so explicit CLI dirs also inherit
 		// matching client.yaml excludes and per-directory one_file_system settings.
@@ -1028,6 +1047,54 @@ func main() {
 
 	p2pPrivKey := id.Libp2pPrivKey
 
+	// Validate mandatory server pinning before running any pre_backup hooks so
+	// misconfigured clients fail fast instead of spending minutes dumping databases.
+	if !*fakeUpload {
+		if cfg.Server.ExpectedServerKey == "" {
+			log.Fatal("expected_server_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
+		}
+		if cfg.Server.ExpectedServerPQKey == "" {
+			log.Fatal("expected_server_pq_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
+		}
+	}
+
+	// Execute pre_backup hooks after acquiring <sqlite_path>.lock and validating
+	// local DB + identity, but BEFORE dialing the server, so long DB dumps do not
+	// idle-timeout QUIC/TCP connections and hooks can bring up VPN tunnels or mount snapshots.
+	var backupHookEnv client.BackupHookEnv
+	var backupHookSigCtx context.Context
+	var stopBackupHookSig context.CancelFunc
+	preBackupHooksStarted := false
+	if isBackupCmd && !isBackupListCmd && !isBackupDryRun && backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
+		var hookDirs []string
+		for _, s := range backupSources {
+			hookDirs = append(hookDirs, s.Path)
+		}
+		backupHookEnv = client.BackupHookEnv{
+			BackupDirs:   hookDirs,
+			DBPath:       actualDBPath,
+			ConfigPath:   *configPath,
+			HostName:     cfg.HostName,
+			BackupStatus: "running",
+		}
+		backupHookSigCtx, stopBackupHookSig = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopBackupHookSig()
+
+		preBackupHooksStarted = true
+		if preErr := backupHookRunner.RunPreBackup(backupHookSigCtx, backupHookEnv); preErr != nil {
+			log.Printf("Pre-backup hook failed; aborting backup: %v", preErr)
+			backupHookEnv.BackupStatus = "failed"
+			backupHookEnv.HookError = preErr.Error()
+			_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+			_ = backupHookRunner.RunFinally(context.Background(), backupHookEnv)
+			if database != nil {
+				database.Close()
+			}
+			exitCode = 1
+			return
+		}
+	}
+
 	var rpcClient client.RPCClient
 	if *fakeUpload {
 		rpcClient = client.NewMockRPCClient(nil)
@@ -1037,15 +1104,20 @@ func main() {
 			serverAddr = "127.0.0.1:8080"
 		}
 
-		if cfg.Server.ExpectedServerKey == "" {
-			log.Fatal("expected_server_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
-		}
-		if cfg.Server.ExpectedServerPQKey == "" {
-			log.Fatal("expected_server_pq_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
-		}
-
 		rm, rmErr := p2p.NewClientResourceManager(cfg.Pipeline.UploadThreads)
 		if rmErr != nil {
+			if preBackupHooksStarted {
+				log.Printf("Failed to initialize resource manager: %v", rmErr)
+				backupHookEnv.BackupStatus = "failed"
+				backupHookEnv.HookError = rmErr.Error()
+				_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+				_ = backupHookRunner.RunFinally(context.Background(), backupHookEnv)
+				if database != nil {
+					database.Close()
+				}
+				exitCode = 1
+				return
+			}
 			log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 		}
 
@@ -1058,6 +1130,18 @@ func main() {
 			libp2p.ResourceManager(rm),
 		)
 		if err != nil {
+			if preBackupHooksStarted {
+				log.Printf("Failed to start libp2p client host: %v", err)
+				backupHookEnv.BackupStatus = "failed"
+				backupHookEnv.HookError = err.Error()
+				_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+				_ = backupHookRunner.RunFinally(context.Background(), backupHookEnv)
+				if database != nil {
+					database.Close()
+				}
+				exitCode = 1
+				return
+			}
 			log.Fatalf("Failed to start libp2p client host: %v", err)
 		}
 		defer p2pHost.Close()
@@ -1065,6 +1149,18 @@ func main() {
 		ctx := context.Background()
 		rpcClient, err = client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, cfg.Server.ExpectedServerPQKey, id.PQTLSCert, verbose, extraVerbose)
 		if err != nil {
+			if preBackupHooksStarted {
+				log.Printf("Failed to connect to server at %s: %v", serverAddr, err)
+				backupHookEnv.BackupStatus = "failed"
+				backupHookEnv.HookError = fmt.Sprintf("connect to server %s: %v", serverAddr, err)
+				_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+				_ = backupHookRunner.RunFinally(context.Background(), backupHookEnv)
+				if database != nil {
+					database.Close()
+				}
+				exitCode = 1
+				return
+			}
 			log.Fatalf("Failed to connect to server at %s: %v", serverAddr, err)
 		}
 		defer rpcClient.Close()
@@ -1499,6 +1595,13 @@ func main() {
 		excludeCaches := cfg.EffectiveExcludeCaches()
 
 		if isBackupDryRun {
+			if backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
+				fmt.Printf("Dry-run: skipping %d pre, %d post, %d on_error, %d finally hook(s).\n",
+					len(backupHookRunner.Hooks.PreBackup),
+					len(backupHookRunner.Hooks.PostBackup),
+					len(backupHookRunner.Hooks.OnError),
+					len(backupHookRunner.Hooks.Finally))
+			}
 			enableCompression := true
 			if cfg.Crypto.EnableCompression != nil {
 				enableCompression = *cfg.Crypto.EnableCompression
@@ -1759,6 +1862,35 @@ func main() {
 				} else if verbose {
 					fmt.Println("No partial open shard to seal.")
 				}
+			}
+		}
+
+		if backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
+			m := crawler.Metrics()
+			backupHookEnv.BackupID = backupID
+			backupHookEnv.BackupStatus = finalStatus
+			backupHookEnv.FilesTotal = m.TotalFiles()
+			backupHookEnv.FilesChanged = m.NewFiles + m.ChangedFiles
+			backupHookEnv.FilesUploaded = stats.FilesUploaded.Load()
+			backupHookEnv.BytesUploaded = stats.BytesUploaded.Load()
+
+			if finalStatus == "completed" {
+				if postErr := backupHookRunner.RunPostBackup(backupHookSigCtx, backupHookEnv); postErr != nil {
+					log.Printf("Post-backup hook failed: %v", postErr)
+					exitCode = 1
+					backupHookEnv.BackupStatus = "failed"
+					backupHookEnv.HookError = postErr.Error()
+					_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+				}
+			} else {
+				backupHookEnv.HookError = fmt.Sprintf("backup #%d %s (failed batches=%d, failed chunks=%d)",
+					backupID, finalStatus, uploader.FailedBatches(), len(uploader.FailedHashes()))
+				_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+			}
+
+			if finErr := backupHookRunner.RunFinally(context.Background(), backupHookEnv); finErr != nil {
+				log.Printf("Finally hook failed: %v", finErr)
+				exitCode = 1
 			}
 		}
 
@@ -2584,18 +2716,24 @@ func hasHelpFlag(subArgs []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch cmd {
 	case "backup":
-		fmt.Println("Usage: client [global options] backup [-v|-vv] [--exclude path] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
+		fmt.Println("Usage: client [global options] backup [-v|-vv] [-x|--one-file-system] [--exclude path] [--pre-hook cmd] [--post-hook cmd] [--on-error-hook cmd] [--finally-hook cmd] [--no-hooks] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
 		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
 		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
 		fmt.Println("\nOptions:")
-		fmt.Println("  -v                Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
-		fmt.Println("  -vv               Extra verbose per-file and per-batch logging (same as -v -v)")
-		fmt.Println("  --exclude string  Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
-		fmt.Println("  --list            List all previous backup snapshots recorded in local backup.db (offline)")
-		fmt.Println("  --dry-run         Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
-		fmt.Println("                    deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
-		fmt.Println("  --seal            Immediately seal the server's active open shard after backup so partial shards are")
-		fmt.Println("                    erasure-coded and sent off-site right away instead of waiting for auto-seal")
+		fmt.Println("  -v                      Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
+		fmt.Println("  -vv                     Extra verbose per-file and per-batch logging (same as -v -v)")
+		fmt.Println("  -x, --one-file-system   Do not cross filesystem mount boundaries")
+		fmt.Println("  --exclude string        Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
+		fmt.Println("  --pre-hook string       Shell command to run before backup starts (repeatable; runs after hooks.pre_backup in client.yaml)")
+		fmt.Println("  --post-hook string      Shell command to run after a clean backup completes (repeatable; runs after hooks.post_backup)")
+		fmt.Println("  --on-error-hook string  Shell command to run if a pre-hook, backup, or post-hook fails (repeatable)")
+		fmt.Println("  --finally-hook string   Shell command to always run at the end of backup once pre-hooks start (repeatable; e.g. cleanup)")
+		fmt.Println("  --no-hooks              Skip all configured backup hooks for this run")
+		fmt.Println("  --list                  List all previous backup snapshots recorded in local backup.db (offline)")
+		fmt.Println("  --dry-run               Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
+		fmt.Println("                          deduplicated, and to-be-uploaded files/bytes without uploading, running hooks, or modifying backup.db")
+		fmt.Println("  --seal                  Immediately seal the server's active open shard after backup so partial shards are")
+		fmt.Println("                          erasure-coded and sent off-site right away instead of waiting for auto-seal")
 		fmt.Println("\nExamples:")
 		fmt.Println("  client backup /path/to/folder")
 		fmt.Println("  client backup ~ --exclude ~/models --exclude .cache")

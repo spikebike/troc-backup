@@ -67,6 +67,30 @@ A list of directories to back up by default if none are specified on the command
 | `excludes` | []string | List of subdirectories, files, or glob patterns to skip for this root (supports leading `~`, absolute paths, paths relative to `path`, basename globs like `*.tmp`, and recursive `**` globs like `**/.cache`) |
 | `one_file_system` | bool | Optional per-directory override for `one_file_system`. Precedence: CLI `-x` / `--one-file-system` (when passed) → per-directory `one_file_system` → top-level `one_file_system` (default `false`). |
 
+## hooks
+Optional shell commands executed around `client backup` (such as `pg_dump`/`mysqldump` staging, LVM/ZFS/Btrfs snapshot setup/teardown, VPN bring-up, or Healthchecks.io / Uptime Kuma monitoring webhooks). Hooks run after acquiring the exclusive `<sqlite_path>.lock` and validating local identity/database, and `pre_backup` executes **before** dialing the server so long database dumps do not idle-timeout QUIC/TCP connections. `client backup --list` and `--dry-run` skip hooks; pass `--no-hooks` to skip hooks on any manual backup run.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `pre_backup` | []string | `[]` | Commands run sequentially before crawling starts (via `sh -c` on Unix, `cmd.exe /C` on Windows). By default, a non-zero exit aborts the backup immediately and triggers `on_error` + `finally`. |
+| `post_backup` | []string | `[]` | Commands run sequentially after a clean backup completes (including metadata upload and optional `--seal`). Skipped if the backup had errors (`completed_with_errors`). |
+| `on_error` | []string | `[]` | Commands run best-effort (all commands execute even if one fails) whenever `pre_backup`, server connection, the backup pipeline, or `post_backup` fails. |
+| `finally` | []string | `[]` | Commands always run best-effort at the end once `pre_backup` has started, regardless of success or failure (ideal for removing temp dumps or unmounting snapshots). |
+| `timeout` | string | `"1h"` | Per-command timeout duration (e.g. `"30m"`, `"1h"`, `"120s"`; `"0"` disables timeouts). |
+| `continue_on_pre_error` | bool | `false` | When `true`, log `pre_backup` failures as warnings and continue with the backup instead of aborting. |
+
+### Hook Environment Variables
+Each hook subprocess receives read-only `TBR_*` metadata environment variables (secret keys such as `mnemonic`, `host_key`, `shared_key`, and `MasterKey` are **never** exposed):
+- `TBR_HOOK_PHASE`: `pre_backup`, `post_backup`, `on_error`, or `finally`
+- `TBR_BACKUP_DIRS`: `:`-separated (`;` on Windows) resolved backup root directories
+- `TBR_DB_PATH`, `TBR_CONFIG_PATH`, `TBR_HOST_NAME`
+- `TBR_BACKUP_ID`: numeric backup ID (`0` if aborted during `pre_backup`)
+- `TBR_BACKUP_STATUS`: `running`, `completed`, `completed_with_errors`, or `failed`
+- `TBR_FILES_TOTAL`, `TBR_FILES_CHANGED`, `TBR_FILES_UPLOADED`, `TBR_BYTES_UPLOADED`
+- `TBR_HOOK_ERROR`: error summary when in `on_error` or `finally` after a failure
+
+> **Recovery Security Note:** During bare-metal recovery (`client init`), recovered `hooks:` from an older host are intentionally **not** auto-enabled on the new machine; inspect them with `client recover` before adding `hooks:` to `client.yaml`.
+
 ## Example
 ```yaml
 mnemonic: "word1 word2 ... word24"
@@ -120,4 +144,16 @@ retention:
   keep_yearly: 3
   keep_deleted_days: 30
   auto_prune: false
+
+# Optional pre/post backup hooks (DB dumps, snapshots, monitoring pings)
+# hooks:
+#   timeout: "30m"
+#   pre_backup:
+#     - "pg_dump mydb > /var/backups/mydb.sql"
+#   post_backup:
+#     - "curl -fsS -m 10 https://hc-ping.com/your-uuid"
+#   on_error:
+#     - "curl -fsS -m 10 https://hc-ping.com/your-uuid/fail"
+#   finally:
+#     - "rm -f /var/backups/mydb.sql"
 ```
