@@ -13,10 +13,12 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -292,6 +294,7 @@ func main() {
 	isCheckCmd := (command == "check")
 	isVerifyCmd := (command == "verify")
 	isRestoreCmd := (command == "restore")
+	isMountCmd := (command == "mount")
 	isHistoryCmd := (command == "history")
 	isChurnCmd := (command == "churn")
 	isBackupCmd := (command == "backup")
@@ -371,8 +374,47 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isCheckCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, check, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isCheckCmd && !isVerifyCmd && !isRestoreCmd && !isMountCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, check, verify, restore, mount, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	}
+
+	var mountPoint string
+	var mountCacheMB int
+	var mountAllowOther bool
+	var mountVerbose bool
+	if isMountCmd {
+		mountFS := flag.NewFlagSet("mount", flag.ExitOnError)
+		cacheMBPtr := mountFS.Int("cache-mb", 128, "In-memory LRU cache size in MiB for decompressed chunks (0 disables retention)")
+		allowOtherPtr := mountFS.Bool("allow-other", false, "Allow other local OS users to access the mount (enables kernel default_permissions; requires user_allow_other in /etc/fuse.conf when non-root)")
+		mountVerbosePtr := mountFS.Bool("v", verbose, "Verbose mount lifecycle and chunk cache logging")
+		mArgs, _ := parseSubcommandFlags(mountFS, args[1:])
+		if len(mArgs) != 1 {
+			log.Fatalf("Usage: client mount [--cache-mb 128] [--allow-other] [-v] <mountpoint>")
+		}
+		if *cacheMBPtr < 0 {
+			log.Fatalf("Invalid --cache-mb %d: must be >= 0", *cacheMBPtr)
+		}
+		if !client.MountSupported() {
+			log.Fatalf("%v", client.ErrMountUnsupported)
+		}
+		absMount, mErr := filepath.Abs(expandHomePath(mArgs[0]))
+		if mErr != nil {
+			log.Fatalf("Failed to resolve mountpoint %s: %v", mArgs[0], mErr)
+		}
+		fi, statErr := os.Stat(absMount)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				log.Fatalf("Mountpoint %s does not exist (create it first with: mkdir -p %s)", absMount, absMount)
+			}
+			log.Fatalf("Failed to stat mountpoint %s: %v", absMount, statErr)
+		}
+		if !fi.IsDir() {
+			log.Fatalf("Mountpoint %s is not a directory", absMount)
+		}
+		mountPoint = absMount
+		mountCacheMB = *cacheMBPtr
+		mountAllowOther = *allowOtherPtr
+		mountVerbose = *mountVerbosePtr
 	}
 
 	var checkBackupID int64
@@ -574,7 +616,12 @@ func main() {
 
 	// Initialize the local SQLite database
 	var database *sql.DB
-	if !isRecoverCmd {
+	if isMountCmd {
+		database, err = db.OpenClientDBReadOnly(actualDBPath)
+		if err != nil {
+			log.Fatalf("Failed to open database read-only: %v", err)
+		}
+	} else if !isRecoverCmd {
 		database, err = db.InitClientDB(actualDBPath)
 		if err != nil {
 			log.Fatalf("Failed to initialize database: %v", err)
@@ -1351,6 +1398,36 @@ func main() {
 		if !rep.OK() {
 			exitCode = 1
 		}
+		return
+	}
+
+	if isMountCmd {
+		var maxChunkBytes uint64
+		if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
+			maxChunkBytes = uint64(cfg.Crypto.BlockSizeBytes)
+		}
+		var fallbackBlockSize int64
+		if cfg != nil && cfg.Crypto.BlockSizeBytes > 0 {
+			fallbackBlockSize = int64(cfg.Crypto.BlockSizeBytes)
+		}
+		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		if mErr := client.RunMount(sigCtx, client.MountOptions{
+			DB:                database,
+			RPCClient:         rpcClient,
+			DataKey:           dataKey,
+			MountPoint:        mountPoint,
+			CacheMB:           mountCacheMB,
+			AllowOther:        mountAllowOther,
+			FallbackBlockSize: fallbackBlockSize,
+			MaxChunkBytes:     maxChunkBytes,
+			Verbose:           mountVerbose,
+		}); mErr != nil {
+			log.Printf("Mount failed: %v", mErr)
+			exitCode = 1
+		}
+		database.Close()
 		return
 	}
 
@@ -2460,6 +2537,7 @@ func printTopUsage() {
 	fmt.Println("  check [--sample 5%|--read-data] Audit server blob inventory and decrypt/verify chunks in memory")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
+	fmt.Println("  mount [--cache-mb 128] [--allow-other] <mountpoint>  Mount read-only FUSE snapshot browser (Linux)")
 	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
 	fmt.Println("  churn [--days 30] [--top 15] [path]  Find highest-churn directories in backup.db (offline)")
 	fmt.Println("  recover [destination]           Recover this host's backup.db and client.yaml from server")
@@ -2581,6 +2659,23 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  --preserve-suid    Restore setuid/setgid bits on regular files when running as non-root")
 		fmt.Println("  --include string   Include only matching paths or globs (repeatable; e.g. '*.pdf', 'docs', '**/src/*.go')")
 		fmt.Println("  --exclude string   Exclude matching paths or globs (repeatable; e.g. '*.iso', '**/node_modules'; takes precedence over --include)")
+		return true
+	case "mount":
+		fmt.Println("Usage: client [global options] mount [--cache-mb 128] [--allow-other] [-v] <mountpoint>")
+		fmt.Println("\nMount a read-only FUSE filesystem exposing all completed snapshots under <mountpoint> (Linux):")
+		fmt.Println("  <mountpoint>/by-id/<id>/...           Point-in-time snapshot trees")
+		fmt.Println("  <mountpoint>/by-date/<ts>_id<id>      Symlinks to ../by-id/<id>")
+		fmt.Println("  <mountpoint>/latest                   Symlink to the newest completed snapshot")
+		fmt.Println("\nOpens backup.db read-only in WAL mode without locking, so scheduled backups can run while mounted.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --cache-mb int   In-memory LRU cache size in MiB for decompressed chunks (default 128; 0 disables retention)")
+		fmt.Println("  --allow-other    Allow other local OS users to access the mount (enables kernel default_permissions;")
+		fmt.Println("                   requires user_allow_other in /etc/fuse.conf when non-root)")
+		fmt.Println("  -v               Log mount lifecycle and chunk cache hit/miss/download summary on unmount")
+		fmt.Println("\nExamples:")
+		fmt.Println("  mkdir -p /mnt/troc && client mount /mnt/troc")
+		fmt.Println("  client mount --cache-mb 256 /mnt/troc")
+		fmt.Println("  fusermount3 -u /mnt/troc              # or press Ctrl+C to unmount cleanly")
 		return true
 	case "history":
 		fmt.Println("Usage: client [global options] history <file> [file2 ...]")

@@ -103,7 +103,7 @@ func (s *StateManager) processArchive(archive FileArchive) {
 	// 3. Insert Chunks
 	for _, chunk := range archive.Chunks {
 		// Link chunk to file
-		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.Sequence, chunk.Compressed)
+		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.PlainSize, chunk.Sequence, chunk.Compressed)
 	}
 
 	if s.Verbose {

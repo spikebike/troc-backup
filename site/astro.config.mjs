@@ -56,6 +56,7 @@ export default defineConfig({
 					label: 'Architecture & Internals',
 					items: [
 						{ label: 'Client Upload Pipeline', slug: 'architecture/upload-pipeline' },
+						{ label: 'Read-Only FUSE Mount', slug: 'architecture/fuse-mount' },
 						{ label: 'P2P Transfer Pipeline', slug: 'architecture/p2p-transfers' },
 						{ label: 'DHT Discovery & Adoption', slug: 'architecture/dht-adoption' },
 						{ label: 'Post-Quantum Roadmap', slug: 'architecture/pqc-roadmap' },

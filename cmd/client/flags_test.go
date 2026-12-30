@@ -453,3 +453,38 @@ func TestUploadMetadataRequiresIntactDatabaseAndAllowsMissingOptionalConfig(t *t
 			recDB2, recCfg2, recovered2, err)
 	}
 }
+
+func TestMountCLIFlagsAndValidation(t *testing.T) {
+	out, code := runCLISubprocess(t, "help", "mount")
+	if code != 0 {
+		t.Fatalf("client help mount exited %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "--cache-mb") || !strings.Contains(out, "--allow-other") || !strings.Contains(out, "by-id/") {
+		t.Fatalf("unexpected client help mount output:\n%s", out)
+	}
+
+	out, code = runCLISubprocess(t, "mount", "--help")
+	if code != 0 || !strings.Contains(out, "Usage: client [global options] mount") {
+		t.Fatalf("client mount --help failed (code=%d):\n%s", code, out)
+	}
+
+	// Missing mountpoint argument must fail before dialing server.
+	out, code = runCLISubprocess(t, "mount")
+	if code == 0 || !strings.Contains(out, "Usage: client mount") {
+		t.Fatalf("expected usage error for missing mountpoint (code=%d):\n%s", code, out)
+	}
+
+	// Negative --cache-mb must fail cleanly.
+	tmpDir := t.TempDir()
+	out, code = runCLISubprocess(t, "mount", "--cache-mb", "-1", tmpDir)
+	if code == 0 || !strings.Contains(out, "Invalid --cache-mb") {
+		t.Fatalf("expected invalid --cache-mb error (code=%d):\n%s", code, out)
+	}
+
+	// Non-existent mountpoint must fail with mkdir hint before dialing server.
+	missingDir := filepath.Join(tmpDir, "does_not_exist")
+	out, code = runCLISubprocess(t, "mount", missingDir)
+	if code == 0 || !strings.Contains(out, "does not exist") {
+		t.Fatalf("expected missing mountpoint error (code=%d):\n%s", code, out)
+	}
+}

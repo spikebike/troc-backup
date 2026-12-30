@@ -126,6 +126,9 @@ From `~/tbr-client`:
 # Test restoring your folder into a temporary directory and verify it matches the backup
 /path/to/repo/client restore /path/to/your/folder ./test_restore
 /path/to/repo/client verify /path/to/your/folder ./test_restore
+
+# Or mount all snapshots read-only via FUSE to browse with ls/cp/grep (Linux)
+mkdir -p ./mnt && /path/to/repo/client mount ./mnt
 ```
 
 ---
@@ -133,6 +136,7 @@ From `~/tbr-client`:
 ## Where to Go Next
 - [Security Model & Key Hierarchy](SECURITY_MODEL.md)
 - [Client Commands & Bare-Metal Recovery](CLIENT_COMMANDS.md)
+- [Read-Only FUSE Snapshot Mount](FUSE_MOUNT.md)
 - [Client Disaster Recovery Guide](CLIENT_DISASTER_RECOVERY.md)
 - [Client Configuration Reference](CLIENT_CONFIG.md)
 - [Server Configuration & Machine-Class Tuning](SERVER_CONFIG.md)

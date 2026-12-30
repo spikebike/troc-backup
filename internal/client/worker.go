@@ -77,6 +77,7 @@ type ChunkArchive struct {
 	Sequence   int
 	EncHash    string
 	Size       int
+	PlainSize  int
 	Compressed bool
 }
 
@@ -589,6 +590,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, tracker *FileUp
 				Sequence:   sequence,
 				EncHash:    z.encHash,
 				Size:       z.size,
+				PlainSize:  z.rawLen,
 				Compressed: z.compressed,
 			}, nil
 		}
@@ -708,6 +710,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, tracker *FileUp
 		Sequence:   sequence,
 		EncHash:    encHashHex,
 		Size:       ciphertextSize,
+		PlainSize:  len(rawChunk),
 		Compressed: p.Compress,
 	}, nil
 }

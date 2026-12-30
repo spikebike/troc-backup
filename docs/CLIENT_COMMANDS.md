@@ -62,6 +62,10 @@ Once `backup.db` is recovered, browse and restore files:
 # 5. Restore a file or directory (latest or from a specific backup ID -b):
 ./client restore /home/alice/docs ./restored_docs
 ./client restore -b 3 /home/alice/docs/report.pdf ./restored_v3
+
+# 6. Or browse all snapshots directly as a read-only FUSE filesystem (Linux):
+mkdir -p /mnt/troc
+./client mount /mnt/troc
 ```
 
 ---
@@ -180,6 +184,32 @@ Restore a file or directory tree (including empty directories and hardlink group
 - `--include <pattern>`: restore only files/directories matching `<pattern>` (repeatable; supports basename globs like `'*.pdf'`, recursive globs like `'**/src/*.go'`, target-relative paths like `'docs'`, and `~` / absolute paths). Only ancestor directories of matched files (with their recorded directory permissions and `mtime`s) and explicitly matched directories are created.
 - `--exclude <pattern>`: skip any files or directories matching `<pattern>` (repeatable; e.g. `--exclude '*.iso' --exclude '**/node_modules'`). `--exclude` always takes precedence over `--include`.
 - `--preserve-suid`: restore `setuid` (`04000`) and `setgid` (`02000`) bits on regular files when running as non-root and ownership matches. By default (following Borg/Restic/`tar` hardening), sticky bits (`01000`) and directory `setgid` (`02000`) are restored whenever ownership matches, while regular-file `setuid`/`setgid` bits are restored automatically only when running as `root` *after* `chown` succeeds (and are always stripped if `chown` fails).
+
+### mount
+```
+client mount [--cache-mb 128] [--allow-other] [-v] <mountpoint>
+```
+Mount a read-only FUSE filesystem at `<mountpoint>` (Linux, pure-Go `/dev/fuse` with `CGO_ENABLED=0` and `fusermount3`/`fusermount`) to browse and read historical snapshots with standard tools (`ls`, `cp`, `grep`, `diff`, `rsync`, or a desktop file manager):
+
+```text
+<mountpoint>/
+  by-id/
+    1/<backed-up-paths...>
+    2/<backed-up-paths...>
+  by-date/
+    2026-12-27T22-00-00_id2 -> ../by-id/2
+  latest -> by-id/2
+```
+
+- **Instant mount & lazy SQLite queries:** Direct directory children and intermediate ancestor prefixes are queried lazily from `backup.db` via indexed B-tree lookups rather than loading the manifest into RAM.
+- **Bounded chunk LRU + `singleflight` coalescing:** Kernel 128 KiB FUSE reads and readahead against 4 MiB encrypted chunks are coalesced via `singleflight` (1 RPC download + ciphertext BLAKE3 check + `XChaCha20-Poly1305` decryption + memory-capped Zstandard decompression per chunk) and cached in a bounded LRU keyed by `hash_encrypted`.
+- **Exact random-access seeks & hardlink inodes:** Per-chunk plaintext lengths (`file_blobs.plain_size`) guarantee exact random-access `ReadAt` offsets even if `crypto.block_size_bytes` changes between backups, and hardlinked peers within a snapshot share identical FUSE inodes (`st_ino`).
+- **Live WAL coexistence with scheduled backups:** Opens `backup.db` read-only (`PRAGMA query_only = ON`) without acquiring `<sqlite_path>.lock`, so `client backup` can run concurrently; in-flight (`running`) backups stay hidden until completed, after which they appear live under `by-id/`, `by-date/`, and `latest`.
+- `--cache-mb <N>`: maximum in-memory LRU cache size in MiB for decompressed chunks (default `128`; `0` disables retention while preserving `singleflight` coalescing).
+- `--allow-other`: allow other local OS users to access the mount (requires `user_allow_other` in `/etc/fuse.conf` when non-root; automatically enables kernel `default_permissions` so POSIX `uid`/`gid`/`mode` bits protect private files). By default, FUSE enforces single-user kernel isolation restricted to the mounting user.
+- **Clean unmount:** Press `Ctrl+C` (`SIGINT`/`SIGTERM`) or run `fusermount3 -u <mountpoint>` from another terminal.
+
+See [FUSE_MOUNT.md](FUSE_MOUNT.md) for architecture, lazy B-tree indexing, and chunk LRU / `singleflight` caching internals.
 
 ### status
 ```

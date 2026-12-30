@@ -57,6 +57,11 @@ const DOC_ROUTES = {
 		title: 'Client Upload Pipeline',
 		description: 'Multi-stage Go channel pipeline for crawling, convergent encryption, and batched streaming uploads.',
 	},
+	'FUSE_MOUNT.md': {
+		slug: 'architecture/fuse-mount',
+		title: 'Read-Only FUSE Snapshot Mount',
+		description: 'Pure-Go Linux FUSE snapshot browser with lazy B-tree SQLite queries, singleflight chunk LRU caching, and live WAL coexistence.',
+	},
 	'P2P_TRANSFERS.md': {
 		slug: 'architecture/p2p-transfers',
 		title: 'P2P Transfer Pipeline',

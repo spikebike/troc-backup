@@ -28,7 +28,7 @@ Normalized schema acts as the versioned File System Manifest (`backup.db`):
 - **`directories` table**: `id` (PK), `full_path`, `first_seen`, `last_seen`.
 - **`files` table**: `id` (PK), `dir_id` (FK), `filename`, `first_seen`, `last_seen`, `deleted`, `deleted_at`.
 - **`file_versions` table**: `id` (PK), `file_id` (FK), `backup_id` (FK), `mtime`, `mtime_ns`, `size`, `uid`, `gid`, `mode`, `hash_plain`, `deleted`, `symlink_target`.
-- **`file_blobs` table**: Maps `file_version_id` directly to `hash_encrypted`, `size`, `sequence`, and `compressed` (`1` = Zstd-compressed, `0` = raw). This is the recipe to rebuild a file during restore.
+- **`file_blobs` table**: Maps `file_version_id` directly to `hash_encrypted`, `size` (ciphertext bytes), `plain_size` (uncompressed plaintext bytes for exact random-access FUSE seek offsets), `sequence`, and `compressed` (`1` = Zstd-compressed, `0` = raw). This is the recipe to rebuild a file during restore or read-only FUSE mounting.
 
 #### Client CLI Commands
 - `backup <dir1> <dir2> ...` — Run a backup of the specified directories.
@@ -43,6 +43,9 @@ The client features a concurrent, streaming restorer that mirrors the upload pip
 - **Pooled Keep-Alive Streaming & Zero-Alloc Buffers**: Restores multiple files concurrently across a worker pool (`Restorer.NumWorkers`, default up to 4) over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams (reusing ML-DSA-87 / ML-KEM-1024 sessions across batches and files, with transparent stale-stream retry). Each worker streams verified chunks through a pooled read buffer, cached XChaCha20-Poly1305 AEAD (`ChunkEncryptor.DecryptTo`), reusable decrypt/decompress buffers, and a per-worker single-threaded Zstandard decoder (`file_blobs.compressed`).
 - **Whole-File Integrity Verification**: Streams every restored byte (including zero-filled sparse holes) through BLAKE3 and asserts both the final `hash_plain` and exact byte count against `file_versions` before keeping the output file; partial or corrupted output is removed on error.
 - **Relative Path Mapping & Metadata**: Strips the origin target directory root safely inside `destination_dir` (`ResolveRestorePath`) to prevent path traversal and restores file permissions and nanosecond-precision `mtime`/`mtime_ns`.
+
+#### Read-Only FUSE Snapshot Mount (Linux)
+In addition to explicit `client restore`, Linux clients support `client mount [--cache-mb 128] [--allow-other] <mountpoint>` using pure-Go `github.com/hanwen/go-fuse/v2` (`CGO_ENABLED=0`), exposing `by-id/<id>/...`, `by-date/<ts>_id<id>`, and `latest` via lazy `O(K log D)` SQLite B-tree queries, a bounded decompressed-chunk LRU paired with `singleflight` request coalescing, per-snapshot hardlink inode sharing, and WAL-safe read-only coexistence (`OpenClientDBReadOnly`) alongside live scheduled backups. See [docs/FUSE_MOUNT.md](docs/FUSE_MOUNT.md) for full architecture details.
 
 ### 2. The Server (Zero-Knowledge P2P Node)
 Runs locally or remotely. Never sees plaintext data or client encryption keys.

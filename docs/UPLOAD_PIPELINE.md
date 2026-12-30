@@ -30,7 +30,7 @@ Crypto workers consume `FileJob` entries from `jobChan`. Files larger than `4 * 
 4. **Grab a cipher buffer** — Acquire a slot from the bounded semaphore and pull a reusable buffer from the lazy free-list (allocating on demand up to the configured cap). This blocks if all slots are in use, providing natural backpressure.
 5. **Encrypt & ciphertext hash** — Encrypt the chunk using XChaCha20-Poly1305 (`EncryptWithNonce`) and compute the unkeyed BLAKE3 hash of the ciphertext (`hash_encrypted`), which the zero-knowledge server uses for ingest verification and cross-host deduplication.
 6. **Send an `UploadJob`** — Push the encrypted chunk into `uploadChan`, carrying `Release()` (returns the buffer to the free-list) and `OnFail()` (evicts the chunk from the session cache if upload fails so subsequent chunks in the same run can self-heal).
-7. **Record the recipe** — Save the file version (`file_versions`, including `mtime`, `mtime_ns`, exact bytes read, and whole-file `hash_plain`) and per-chunk recipe (`file_blobs`, including `hash_encrypted`, `size`, `sequence`, and `compressed`) in local SQLite (`backup.db`).
+7. **Record the recipe** — Save the file version (`file_versions`, including `mtime`, `mtime_ns`, exact bytes read, and whole-file `hash_plain`) and per-chunk recipe (`file_blobs`, including `hash_encrypted`, `size`, `plain_size`, `sequence`, and `compressed`) in local SQLite (`backup.db`).
 
 ### 3. Offer Pipeline (`upload_threads`, default 2)
 

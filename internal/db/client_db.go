@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS file_blobs (
     version_id INTEGER NOT NULL,
     hash_encrypted TEXT NOT NULL,
     size INTEGER NOT NULL,
+    plain_size INTEGER NOT NULL DEFAULT 0,
     sequence INTEGER NOT NULL,
     compressed INTEGER NOT NULL DEFAULT 1,
     FOREIGN KEY(version_id) REFERENCES file_versions(id) ON DELETE CASCADE,
@@ -163,4 +164,46 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// OpenClientDBReadOnly opens an existing SQLite manifest database strictly for
+// read-only queries without creating missing files or acquiring exclusive locks.
+// It prefers PRAGMA query_only(ON) so SQLite WAL mode can map -shm alongside
+// concurrent client backup writers, and falls back to mode=ro on read-only
+// filesystems or directories.
+func OpenClientDBReadOnly(dbPath string) (*sql.DB, error) {
+	if isOnDiskSQLitePath(dbPath) {
+		fi, err := os.Stat(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("backup database %s not found: %w", dbPath, err)
+		}
+		if fi.IsDir() {
+			return nil, fmt.Errorf("backup database path %s is a directory", dbPath)
+		}
+	}
+
+	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err == nil {
+		if pingErr := db.Ping(); pingErr == nil {
+			return db, nil
+		}
+		_ = db.Close()
+	}
+
+	// Fallback for read-only media/directories where SQLite cannot open the file read-write.
+	if isOnDiskSQLitePath(dbPath) {
+		roDSN := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)", dbPath)
+		roDB, roErr := sql.Open("sqlite", roDSN)
+		if roErr != nil {
+			return nil, fmt.Errorf("failed to open database read-only: %w", roErr)
+		}
+		if pingErr := roDB.Ping(); pingErr != nil {
+			_ = roDB.Close()
+			return nil, fmt.Errorf("failed to ping read-only database: %w", pingErr)
+		}
+		return roDB, nil
+	}
+
+	return nil, fmt.Errorf("failed to open database %s read-only: %w", dbPath, err)
 }

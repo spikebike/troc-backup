@@ -440,14 +440,14 @@ func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime,
 }
 
 // insertFileBlob asynchronously links a chunk to a file version.
-func insertFileBlob(dbJobChan chan<- db.DBJob, versionID int64, encHash string, size int, sequence int, compressed bool) {
+func insertFileBlob(dbJobChan chan<- db.DBJob, versionID int64, encHash string, size int, plainSize int, sequence int, compressed bool) {
 	compressedInt := 0
 	if compressed {
 		compressedInt = 1
 	}
 	dbJobChan <- db.DBJob{
-		Query:      "INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence, compressed) VALUES (?, ?, ?, ?, ?)",
-		Args:       []interface{}{versionID, encHash, size, sequence, compressedInt},
+		Query:      "INSERT INTO file_blobs (version_id, hash_encrypted, size, plain_size, sequence, compressed) VALUES (?, ?, ?, ?, ?, ?)",
+		Args:       []interface{}{versionID, encHash, size, plainSize, sequence, compressedInt},
 		ResultChan: make(chan db.DBResult, 1),
 	}
 }
@@ -736,18 +736,20 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	return meta, nil
 }
 
-// FileChunkRef identifies an ordered encrypted chunk belonging to a file version
-// and whether its decrypted payload is zstd-compressed.
+// FileChunkRef identifies an ordered encrypted chunk belonging to a file version,
+// its uncompressed plaintext byte length (when recorded), and whether its decrypted
+// payload is zstd-compressed.
 type FileChunkRef struct {
 	Hash       string
+	PlainSize  int
 	Compressed bool
 }
 
-// GetFileChunks retrieves all ordered chunk references (hash + compression flag)
+// GetFileChunks retrieves all ordered chunk references (hash + plain size + compression flag)
 // for a file version.
 func GetFileChunks(db *sql.DB, ctx context.Context, versionID int64) ([]FileChunkRef, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT hash_encrypted, compressed
+		SELECT hash_encrypted, plain_size, compressed
 		FROM file_blobs
 		WHERE version_id = ?
 		ORDER BY sequence ASC
@@ -760,12 +762,14 @@ func GetFileChunks(db *sql.DB, ctx context.Context, versionID int64) ([]FileChun
 	var chunks []FileChunkRef
 	for rows.Next() {
 		var hash string
+		var plainSize int
 		var compInt int
-		if err := rows.Scan(&hash, &compInt); err != nil {
+		if err := rows.Scan(&hash, &plainSize, &compInt); err != nil {
 			return nil, err
 		}
 		chunks = append(chunks, FileChunkRef{
 			Hash:       hash,
+			PlainSize:  plainSize,
 			Compressed: compInt != 0,
 		})
 	}

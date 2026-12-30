@@ -92,6 +92,10 @@ Restore a single file, a subdirectory, or an entire tree into a destination fold
 
 # Restore from a specific earlier backup snapshot
 /path/to/repo/client restore -b 3 /home/alice/Documents ./restored_docs_v3
+
+# Or mount all snapshots read-only via FUSE (Linux) to inspect and copy individual files
+mkdir -p /mnt/troc
+/path/to/repo/client mount /mnt/troc
 ```
 
 ### 5. Verify Restored Integrity (Optional)
