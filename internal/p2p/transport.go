@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"runtime"
@@ -12,8 +13,16 @@ import (
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
+	webtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 const (
@@ -23,6 +32,12 @@ const (
 	TransportTCP = "tcp"
 	// TransportQUIC prefers QUIC (UDP) over TCP using libp2p's DefaultDialRanker.
 	TransportQUIC = "quic"
+
+	// TosCS1 is the IPv4 ToS / IPv6 Traffic Class byte for DiffServ DSCP CS1
+	// (codepoint 8 << 2 = 0x20, RFC 4594 Low-Priority Data). Home Wi-Fi APs
+	// (IEEE 802.11e WMM AC_BK) and SQM routers (sch_cake / fq_codel) map CS1
+	// to the background/bulk queue so interactive household traffic takes priority.
+	TosCS1 = 0x20
 
 	privateFallbackDelay = 30 * time.Millisecond
 	publicFallbackDelay  = 250 * time.Millisecond
@@ -66,6 +81,142 @@ func DialRankerOption(preferredTransport string) libp2p.Option {
 		return libp2p.SwarmOpts(swarm.WithDialRanker(PreferTCPDialRanker))
 	}
 	return libp2p.SwarmOpts(swarm.WithDialRanker(swarm.DefaultDialRanker))
+}
+
+func isIPv6Conn(conn net.Conn, network string) bool {
+	switch network {
+	case "tcp6", "udp6":
+		return true
+	case "tcp4", "udp4":
+		return false
+	}
+	if addr := conn.RemoteAddr(); addr != nil {
+		if ta, ok := addr.(*net.TCPAddr); ok && ta.IP != nil {
+			return ta.IP.To4() == nil
+		}
+	}
+	if addr := conn.LocalAddr(); addr != nil {
+		if ta, ok := addr.(*net.TCPAddr); ok && ta.IP != nil {
+			return ta.IP.To4() == nil
+		}
+	}
+	return false
+}
+
+// SetConnTOS sets IPv4 IP_TOS or IPv6 IPV6_TCLASS on a stream socket (e.g. TCP).
+func SetConnTOS(conn net.Conn, network string, tos int) error {
+	if conn == nil {
+		return fmt.Errorf("nil net.Conn")
+	}
+	if isIPv6Conn(conn, network) {
+		return ipv6.NewConn(conn).SetTrafficClass(tos)
+	}
+	return ipv4.NewConn(conn).SetTOS(tos)
+}
+
+// SetPacketConnTOS sets IPv4 IP_TOS and/or IPv6 IPV6_TCLASS on a datagram socket (e.g. QUIC UDP).
+func SetPacketConnTOS(pc net.PacketConn, network string, tos int) error {
+	if pc == nil {
+		return fmt.Errorf("nil net.PacketConn")
+	}
+	switch network {
+	case "udp4":
+		return ipv4.NewPacketConn(pc).SetTOS(tos)
+	case "udp6":
+		return ipv6.NewPacketConn(pc).SetTrafficClass(tos)
+	default:
+		// Dual-stack or unspecified UDP socket: mark both families best-effort.
+		err6 := ipv6.NewPacketConn(pc).SetTrafficClass(tos)
+		err4 := ipv4.NewPacketConn(pc).SetTOS(tos)
+		if err6 == nil || err4 == nil {
+			return nil
+		}
+		return err4
+	}
+}
+
+func connTOS(conn net.Conn, isV6 bool) (int, error) {
+	if isV6 {
+		return ipv6.NewConn(conn).TrafficClass()
+	}
+	return ipv4.NewConn(conn).TOS()
+}
+
+func packetConnTOS(pc net.PacketConn, isV6 bool) (int, error) {
+	if isV6 {
+		return ipv6.NewPacketConn(pc).TrafficClass()
+	}
+	return ipv4.NewPacketConn(pc).TOS()
+}
+
+type dscpContextDialer struct {
+	tos            int
+	dialer         net.Dialer
+	onSocketMarked func(proto string, readbackTOS int)
+}
+
+func (d *dscpContextDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if setErr := SetConnTOS(conn, network, d.tos); setErr == nil && d.onSocketMarked != nil {
+		if rb, rbErr := connTOS(conn, isIPv6Conn(conn, network)); rbErr == nil {
+			d.onSocketMarked("tcp", rb)
+		}
+	}
+	return conn, nil
+}
+
+func dscpTCPDialerForAddr(tos int, onSocketMarked func(proto string, readbackTOS int)) tcp.DialerForAddr {
+	dialer := &dscpContextDialer{
+		tos:            tos,
+		dialer:         net.Dialer{KeepAlive: 30 * time.Second},
+		onSocketMarked: onSocketMarked,
+	}
+	return func(_ multiaddr.Multiaddr) (tcp.ContextDialer, error) {
+		return dialer, nil
+	}
+}
+
+func dscpListenUDP(tos int, onSocketMarked func(proto string, readbackTOS int)) func(network string, laddr *net.UDPAddr) (net.PacketConn, error) {
+	return func(network string, laddr *net.UDPAddr) (net.PacketConn, error) {
+		conn, err := net.ListenUDP(network, laddr)
+		if err != nil {
+			return nil, err
+		}
+		if setErr := SetPacketConnTOS(conn, network, tos); setErr == nil && onSocketMarked != nil {
+			isV6 := network == "udp6"
+			if rb, rbErr := packetConnTOS(conn, isV6); rbErr == nil {
+				dscpNotify := onSocketMarked
+				dscpNotify("udp", rb)
+			}
+		}
+		// Return the unwrapped *net.UDPConn so quic-go preserves all fast-path
+		// type assertions (OOB ECN, GSO/GRO, ReadMsgUDPAddrPort, buffer sizing).
+		return conn, nil
+	}
+}
+
+// LowPriorityDSCPOption returns a libp2p option that marks outgoing TCP and QUIC
+// (UDP) sockets with DiffServ DSCP CS1 (0x20) when enabled is true.
+// When enabled is false (the default), it returns a no-op option.
+func LowPriorityDSCPOption(enabled bool) libp2p.Option {
+	if !enabled {
+		return libp2p.ChainOptions()
+	}
+	return lowPriorityDSCPOption(TosCS1, nil)
+}
+
+func lowPriorityDSCPOption(tos int, onSocketMarked func(proto string, readbackTOS int)) libp2p.Option {
+	return libp2p.ChainOptions(
+		libp2p.Transport(tcp.NewTCPTransport, tcp.WithDialerForAddr(dscpTCPDialerForAddr(tos, onSocketMarked))),
+		libp2p.Transport(libp2pquic.NewTransport),
+		libp2p.Transport(ws.New),
+		libp2p.Transport(webtransport.New),
+		libp2p.Transport(libp2pwebrtc.New),
+		libp2p.QUICReuse(quicreuse.NewConnManager, quicreuse.OverrideListenUDP(dscpListenUDP(tos, onSocketMarked))),
+	)
 }
 
 func isTCPMultiaddr(a multiaddr.Multiaddr) bool {

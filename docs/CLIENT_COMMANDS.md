@@ -12,6 +12,7 @@ Options:
   -server string         Override server address (host:port or multiaddr, useful for bare-metal recover)
   -server-key string     Override expected server ECDSA P-384 public key hex
   -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
+  -low-priority          Mark outgoing TCP/QUIC packets with low-priority DSCP CS1 (0x20) for Wi-Fi WMM / router SQM (overrides server.low_priority_dscp)
   -v                     Verbose output: once-a-minute backup progress totals (use -vv or -v -v for per-file logging)
   -vv                    Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)
   -wait-lock duration    Maximum time to wait for an active backup/prune/reset lock on backup.db (e.g. 5m, 30s; default 0 = fail immediately)

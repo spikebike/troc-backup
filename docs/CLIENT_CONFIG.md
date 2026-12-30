@@ -19,6 +19,7 @@
 | `expected_server_key` | string | Mandatory. The Hex ECDSA P-384 public key of the server (get it via `server identity`). |
 | `expected_server_pq_key` | string | Mandatory. The 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key (get it via `server identity`). Enforces post-quantum mutual TLS pinning on every stream. |
 | `preferred_transport` | string | Optional. Preferred transport when connecting to the server: `tcp` (default — fastest bulk throughput over LAN/WAN/100G+ links with automatic QUIC fallback) or `quic` (QUIC-first with TCP fallback). |
+| `low_priority_dscp` | bool | Optional (default `false`). When `true`, marks outgoing client TCP and QUIC (UDP) packets with DiffServ **DSCP `CS1`** (`0x20`, RFC 4594 Low-Priority Data) so home Wi-Fi APs (WMM `AC_BK`) and SQM/QoS routers (`sch_cake` / `fq_codel`) deprioritize backup traffic behind interactive household traffic. |
 
 ## crypto
 | Parameter | Type | Default | Description |
@@ -99,6 +100,7 @@ server:
   address: "127.0.0.1:8081"
   expected_server_key: "3076...a1b2"
   expected_server_pq_key: "9f4c...7d0e"
+  # low_priority_dscp: true # Optional (default false): mark outgoing TCP/QUIC packets DSCP CS1 (0x20) for Wi-Fi WMM / router SQM
 
 exclude_caches: true # Auto-skip CACHEDIR.TAG and .nobackup directories
 excludes:

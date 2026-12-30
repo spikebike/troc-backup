@@ -210,6 +210,7 @@ func main() {
 	serverFlag := flag.String("server", "", "Override server address (host:port or multiaddr, useful for bare-metal recover)")
 	serverKeyFlag := flag.String("server-key", "", "Override expected server ECDSA P-384 public key hex")
 	serverPQKeyFlag := flag.String("server-pq-key", "", "Override expected server ML-DSA-87 fingerprint hex")
+	lowPriorityFlag := flag.Bool("low-priority", false, "Mark outgoing TCP/QUIC traffic as low-priority DSCP CS1 (0x20) for Wi-Fi WMM / router SQM (overrides server.low_priority_dscp)")
 	var v verbosity
 	flag.Var(&v, "v", "Verbose output: print once-a-minute progress totals during backup (use -vv or -v -v for per-file logging)")
 	flag.Var(verbosityDouble{&v}, "vv", "Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)")
@@ -279,6 +280,9 @@ func main() {
 	}
 	if *serverPQKeyFlag != "" {
 		cfg.Server.ExpectedServerPQKey = *serverPQKeyFlag
+	}
+	if *lowPriorityFlag {
+		cfg.Server.LowPriorityDSCP = true
 	}
 
 	// Explicit -db CLI flag takes precedence over sqlite_path in client.yaml.
@@ -614,6 +618,9 @@ func main() {
 		log.Printf("Verbose logging: ENABLED")
 		log.Printf("Fake upload: %v", *fakeUpload)
 		log.Printf("Database path: %s", actualDBPath)
+		if cfg.EffectiveLowPriorityDSCP() {
+			log.Printf("Low-priority DSCP marking: ENABLED (CS1 / 0x20)")
+		}
 		if isBackupCmd && !isBackupListCmd {
 			var paths []string
 			for _, s := range backupSources {
@@ -1153,6 +1160,7 @@ func main() {
 			libp2p.NoListenAddrs, // Client doesn't need to listen for incoming connections
 			p2p.TLSOnlySecurity(),
 			p2p.DialRankerOption(cfg.EffectivePreferredTransport()),
+			p2p.LowPriorityDSCPOption(cfg.EffectiveLowPriorityDSCP()),
 			libp2p.ResourceManager(rm),
 		)
 		if err != nil {

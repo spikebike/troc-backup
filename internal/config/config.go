@@ -38,6 +38,7 @@ type ClientConfig struct {
 		ExpectedServerKey   string `yaml:"expected_server_key"`             // Hex PKIX public key (ECDSA P-384) of the server
 		ExpectedServerPQKey string `yaml:"expected_server_pq_key"`          // 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key
 		PreferredTransport  string `yaml:"preferred_transport,omitempty"`   // Preferred transport: "tcp" (default, fastest bulk throughput) or "quic"
+		LowPriorityDSCP     bool   `yaml:"low_priority_dscp,omitempty"`     // Optional (default false): mark outgoing TCP/QUIC packets with DSCP CS1 (0x20)
 	} `yaml:"server"`
 
 	Crypto struct {
@@ -408,6 +409,12 @@ func (c *ClientConfig) EffectivePreferredTransport() string {
 		return "quic"
 	}
 	return DefaultPreferredTransport
+}
+
+// EffectiveLowPriorityDSCP reports whether outgoing client TCP/QUIC packets
+// should be marked with DiffServ DSCP CS1 (0x20) low-priority traffic class.
+func (c *ClientConfig) EffectiveLowPriorityDSCP() bool {
+	return c != nil && c.Server.LowPriorityDSCP
 }
 
 func effectiveRetentionInt(ptr *int, def int) int {

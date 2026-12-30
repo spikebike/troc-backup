@@ -2,7 +2,10 @@ package p2p
 
 import (
 	"context"
+	"io"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +13,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
+	"gopkg.in/yaml.v3"
+	"p2p-backup/internal/config"
 )
 
 func TestPreferTCPDialRankerOrdering(t *testing.T) {
@@ -244,5 +249,212 @@ func TestHighConcurrencyServerResourceManagerSupports32Streams(t *testing.T) {
 			t.Fatalf("stream %d/%d failed handshake ack: err=%v ack=%x", i+1, targetStreams, err, ack[0])
 		}
 		streams = append(streams, s)
+	}
+}
+
+func TestSetConnAndPacketConnTOS(t *testing.T) {
+	// 1. ClientConfig default is false (omitted on marshal) and round-trips true cleanly.
+	var defCfg config.ClientConfig
+	if defCfg.EffectiveLowPriorityDSCP() {
+		t.Fatal("expected EffectiveLowPriorityDSCP() to default to false")
+	}
+	defYAML, err := yaml.Marshal(&defCfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal default: %v", err)
+	}
+	if strings.Contains(string(defYAML), "low_priority_dscp") {
+		t.Fatalf("expected low_priority_dscp to be omitted when false:\n%s", string(defYAML))
+	}
+
+	var parsed config.ClientConfig
+	if err := yaml.Unmarshal([]byte("server:\n  low_priority_dscp: true\n"), &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if !parsed.EffectiveLowPriorityDSCP() {
+		t.Fatal("expected EffectiveLowPriorityDSCP() == true after unmarshaling true")
+	}
+
+	// 2. IPv4 TCP socket kernel IP_TOS readback.
+	ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer ln4.Close()
+	go func() {
+		if c, aErr := ln4.Accept(); aErr == nil {
+			_ = c.Close()
+		}
+	}()
+	c4, err := net.Dial("tcp4", ln4.Addr().String())
+	if err != nil {
+		t.Fatalf("dial tcp4: %v", err)
+	}
+	defer c4.Close()
+
+	if err := SetConnTOS(c4, "tcp4", TosCS1); err != nil {
+		t.Fatalf("SetConnTOS(tcp4, TosCS1): %v", err)
+	}
+	if got, err := connTOS(c4, false); err != nil || got != TosCS1 {
+		t.Fatalf("tcp4 kernel TOS = 0x%02x (err=%v), want 0x%02x", got, err, TosCS1)
+	}
+
+	// 3. IPv4 UDP PacketConn kernel IP_TOS readback.
+	u4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp4: %v", err)
+	}
+	defer u4.Close()
+	if err := SetPacketConnTOS(u4, "udp4", TosCS1); err != nil {
+		t.Fatalf("SetPacketConnTOS(udp4, TosCS1): %v", err)
+	}
+	if got, err := packetConnTOS(u4, false); err != nil || got != TosCS1 {
+		t.Fatalf("udp4 kernel TOS = 0x%02x (err=%v), want 0x%02x", got, err, TosCS1)
+	}
+
+	// 4. IPv6 TCP & UDP kernel IPV6_TCLASS readback (when IPv6 loopback is available).
+	if ln6, err := net.Listen("tcp6", "[::1]:0"); err == nil {
+		defer ln6.Close()
+		go func() {
+			if c, aErr := ln6.Accept(); aErr == nil {
+				_ = c.Close()
+			}
+		}()
+		c6, err := net.Dial("tcp6", ln6.Addr().String())
+		if err != nil {
+			t.Fatalf("dial tcp6: %v", err)
+		}
+		defer c6.Close()
+		if err := SetConnTOS(c6, "tcp6", TosCS1); err != nil {
+			t.Fatalf("SetConnTOS(tcp6, TosCS1): %v", err)
+		}
+		if got, err := connTOS(c6, true); err != nil || got != TosCS1 {
+			t.Fatalf("tcp6 kernel TrafficClass = 0x%02x (err=%v), want 0x%02x", got, err, TosCS1)
+		}
+	}
+	if u6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0}); err == nil {
+		defer u6.Close()
+		if err := SetPacketConnTOS(u6, "udp6", TosCS1); err != nil {
+			t.Fatalf("SetPacketConnTOS(udp6, TosCS1): %v", err)
+		}
+		if got, err := packetConnTOS(u6, true); err != nil || got != TosCS1 {
+			t.Fatalf("udp6 kernel TrafficClass = 0x%02x (err=%v), want 0x%02x", got, err, TosCS1)
+		}
+	}
+}
+
+func TestLowPriorityDSCPLibp2pTCPAndQUIC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srvHost, err := libp2p.New(
+		libp2p.ListenAddrStrings(
+			"/ip4/127.0.0.1/tcp/0",
+			"/ip4/127.0.0.1/udp/0/quic-v1",
+		),
+		TLSOnlySecurity(),
+	)
+	if err != nil {
+		t.Fatalf("srvHost: %v", err)
+	}
+	defer srvHost.Close()
+
+	srvHost.SetStreamHandler(ProtocolStream, func(s network.Stream) {
+		defer s.Close()
+		_, _ = s.Write([]byte("ok"))
+	})
+
+	var tcpAddrs, quicAddrs []multiaddr.Multiaddr
+	for _, a := range srvHost.Addrs() {
+		if isTCPMultiaddr(a) {
+			tcpAddrs = append(tcpAddrs, a)
+		} else if isQUICMultiaddr(a) {
+			quicAddrs = append(quicAddrs, a)
+		}
+	}
+
+	// 1. Default off (enabled=false) connects cleanly with standard transports.
+	offClient, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		TLSOnlySecurity(),
+		DialRankerOption(TransportTCP),
+		LowPriorityDSCPOption(false),
+	)
+	if err != nil {
+		t.Fatalf("offClient: %v", err)
+	}
+	defer offClient.Close()
+	if err := offClient.Connect(ctx, peer.AddrInfo{ID: srvHost.ID(), Addrs: tcpAddrs}); err != nil {
+		t.Fatalf("offClient connect: %v", err)
+	}
+
+	// 2. Enabled=true over TCP marks outgoing TCP socket with DSCP CS1 (0x20).
+	var mu sync.Mutex
+	seen := make(map[string]int)
+	observer := func(proto string, readbackTOS int) {
+		mu.Lock()
+		seen[proto] = readbackTOS
+		mu.Unlock()
+	}
+
+	tcpClient, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		TLSOnlySecurity(),
+		DialRankerOption(TransportTCP),
+		lowPriorityDSCPOption(TosCS1, observer),
+	)
+	if err != nil {
+		t.Fatalf("tcpClient: %v", err)
+	}
+	defer tcpClient.Close()
+
+	if err := tcpClient.Connect(ctx, peer.AddrInfo{ID: srvHost.ID(), Addrs: tcpAddrs}); err != nil {
+		t.Fatalf("tcpClient connect: %v", err)
+	}
+	s1, err := tcpClient.NewStream(ctx, srvHost.ID(), ProtocolStream)
+	if err != nil {
+		t.Fatalf("tcpClient stream: %v", err)
+	}
+	var buf [2]byte
+	if _, err := io.ReadFull(s1, buf[:]); err != nil || string(buf[:]) != "ok" {
+		t.Fatalf("tcpClient read = %q err=%v", string(buf[:]), err)
+	}
+	_ = s1.Close()
+
+	mu.Lock()
+	gotTCP, okTCP := seen["tcp"]
+	mu.Unlock()
+	if !okTCP || gotTCP != TosCS1 {
+		t.Fatalf("expected libp2p TCP socket TOS=0x%02x, got ok=%v tos=0x%02x", TosCS1, okTCP, gotTCP)
+	}
+
+	// 3. Enabled=true over QUIC marks outgoing UDP socket with DSCP CS1 (0x20).
+	quicClient, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		TLSOnlySecurity(),
+		DialRankerOption(TransportQUIC),
+		lowPriorityDSCPOption(TosCS1, observer),
+	)
+	if err != nil {
+		t.Fatalf("quicClient: %v", err)
+	}
+	defer quicClient.Close()
+
+	if err := quicClient.Connect(ctx, peer.AddrInfo{ID: srvHost.ID(), Addrs: quicAddrs}); err != nil {
+		t.Fatalf("quicClient connect: %v", err)
+	}
+	s2, err := quicClient.NewStream(ctx, srvHost.ID(), ProtocolStream)
+	if err != nil {
+		t.Fatalf("quicClient stream: %v", err)
+	}
+	if _, err := io.ReadFull(s2, buf[:]); err != nil || string(buf[:]) != "ok" {
+		t.Fatalf("quicClient read = %q err=%v", string(buf[:]), err)
+	}
+	_ = s2.Close()
+
+	mu.Lock()
+	gotUDP, okUDP := seen["udp"]
+	mu.Unlock()
+	if !okUDP || gotUDP != TosCS1 {
+		t.Fatalf("expected libp2p QUIC UDP socket TOS=0x%02x, got ok=%v tos=0x%02x", TosCS1, okUDP, gotUDP)
 	}
 }
