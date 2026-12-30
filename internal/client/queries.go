@@ -31,7 +31,7 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
-		WHERE d.full_path = ? AND f.deleted = 0
+		WHERE d.full_path = ? AND f.deleted = 0 AND f.is_stdin = 0
 		  AND v.id = (SELECT MAX(id) FROM file_versions WHERE file_id = f.id AND deleted = 0)
 	`
 	rows, err := database.Query(query, dirPath)
@@ -192,7 +192,8 @@ func getActiveDirsUnderRoots(database *sql.DB, roots []string) ([]string, error)
 		SELECT d.full_path
 		FROM directories d
 		WHERE (` + strings.Join(clauses, " OR ") + `)
-		  AND (d.deleted = 0 OR EXISTS (SELECT 1 FROM files f WHERE f.dir_id = d.id AND f.deleted = 0))
+		  AND (d.deleted = 0 OR EXISTS (SELECT 1 FROM files f WHERE f.dir_id = d.id AND f.deleted = 0 AND f.is_stdin = 0))
+		  AND NOT EXISTS (SELECT 1 FROM files fs WHERE fs.dir_id = d.id AND fs.deleted = 0 AND fs.is_stdin = 1)
 	`
 	rows, err := database.Query(q, args...)
 	if err != nil {
@@ -395,21 +396,36 @@ func markFileDeleted(dbJobChan chan<- db.DBJob, dirID int64, fileName string, ba
 	}
 }
 
-// insertFile syncronously inserts or updates a file and returns its ID.
+// insertFile syncronously inserts or updates an on-disk file and returns its ID.
 func insertFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64, error) {
+	return insertFileWithOrigin(dbJobChan, dirID, fileName, false)
+}
+
+// insertStdinFile synchronously inserts or updates a virtual --stdin stream file
+// (marking is_stdin = 1 so subsequent filesystem crawls never mark it deleted).
+func insertStdinFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64, error) {
+	return insertFileWithOrigin(dbJobChan, dirID, fileName, true)
+}
+
+func insertFileWithOrigin(dbJobChan chan<- db.DBJob, dirID int64, fileName string, isStdin bool) (int64, error) {
+	isStdinInt := 0
+	if isStdin {
+		isStdinInt = 1
+	}
 	resChan := make(chan db.DBResult)
 	var fileID int64
 	dbJobChan <- db.DBJob{
 		Query: `
-			INSERT INTO files (dir_id, filename, first_seen, last_seen, deleted, deleted_at)
-			VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, NULL)
+			INSERT INTO files (dir_id, filename, first_seen, last_seen, deleted, deleted_at, is_stdin)
+			VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, NULL, ?)
 			ON CONFLICT(dir_id, filename) DO UPDATE SET
 				last_seen = CURRENT_TIMESTAMP,
 				deleted = 0,
-				deleted_at = NULL
+				deleted_at = NULL,
+				is_stdin = excluded.is_stdin
 			RETURNING id
 		`,
-		Args:       []interface{}{dirID, fileName},
+		Args:       []interface{}{dirID, fileName, isStdinInt},
 		ResultChan: resChan,
 		Scan: func(row *sql.Row) error {
 			return row.Scan(&fileID)
@@ -417,6 +433,21 @@ func insertFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64,
 	}
 	res := <-resChan
 	return fileID, res.Err
+}
+
+// ensureStdinDirectorySnapshot records a live 0700 directory_backups snapshot for
+// a virtual --stdin directory if it does not already have an active snapshot.
+func ensureStdinDirectorySnapshot(database *sql.DB, dbJobChan chan<- db.DBJob, dirPath string, backupID, mtime, mtimeNs int64, uid, gid uint32) {
+	if database == nil || dbJobChan == nil || backupID <= 0 {
+		return
+	}
+	st, err := getDirectoryMetaState(database, dirPath)
+	if err != nil {
+		return
+	}
+	if !st.Exists || st.DirDeleted || !st.HasSnapshot || st.SnapDeleted {
+		recordDirectorySnapshot(dbJobChan, dirPath, backupID, mtime, mtimeNs, uid, gid, 0700)
+	}
 }
 
 // insertFileVersion synchronously inserts a file version and returns its ID.

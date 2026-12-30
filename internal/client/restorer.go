@@ -34,6 +34,18 @@ func writeZerosToHasher(w io.Writer, n int) {
 	}
 }
 
+func writeZerosToWriter(w io.Writer, n int) error {
+	var zeroBuf [32 * 1024]byte
+	for n > 0 {
+		step := min(n, len(zeroBuf))
+		if _, err := w.Write(zeroBuf[:step]); err != nil {
+			return err
+		}
+		n -= step
+	}
+	return nil
+}
+
 const (
 	defaultRestoreWorkers = 4
 
@@ -688,6 +700,287 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	scratch := &restoreScratch{}
 	defer scratch.close()
 	return r.restoreFileWithScratch(ctx, relativePath, targetBackupID, baseTargetPath, scratch)
+}
+
+// RestoreToWriter streams a single regular file directly to dst (e.g. os.Stdout)
+// without writing anything to local disk. It verifies per-chunk decryption and
+// decompression, writes actual zero bytes for all-zero sparse chunks (since pipes
+// cannot seek), and validates exact byte length and whole-file plaintext BLAKE3
+// hash_plain at EOF.
+func (r *Restorer) RestoreToWriter(ctx context.Context, targetPath string, targetBackupID int64, dst io.Writer) error {
+	if dst == nil {
+		return fmt.Errorf("destination writer is nil")
+	}
+	cleanPath := filepath.Clean(targetPath)
+	dirPath := filepath.Dir(cleanPath)
+	fileName := filepath.Base(cleanPath)
+
+	fileID, err := GetFileIDByPathAndName(r.DB, ctx, dirPath, fileName)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("file %s not found in backup database (for --stdout, specify a single file path)", targetPath)
+		}
+		return fmt.Errorf("database error looking up file %s: %w", targetPath, err)
+	}
+
+	meta, err := GetFileVersionMeta(r.DB, ctx, fileID, targetBackupID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("no version found for %s at or before backup %d", targetPath, targetBackupID)
+		}
+		return fmt.Errorf("database error looking up file version: %w", err)
+	}
+
+	if meta.SymlinkTarget != "" {
+		return fmt.Errorf("cannot stream symlink %s -> %s to stdout", targetPath, meta.SymlinkTarget)
+	}
+
+	chunks, err := GetFileChunks(r.DB, ctx, meta.VersionID)
+	if err != nil {
+		return fmt.Errorf("database error looking up file chunks: %w", err)
+	}
+
+	originalSize := meta.OriginalSize
+	if len(chunks) == 0 && originalSize == 0 {
+		emptyHash := hex.EncodeToString(blake3.New(32, nil).Sum(nil))
+		expectedPlainHash := meta.PlainHash
+		if expectedPlainHash == "" {
+			expectedPlainHash = emptyHash
+		}
+		if expectedPlainHash != emptyHash {
+			return fmt.Errorf("restored file %s failed plaintext checksum verification: got %s, expected %s", targetPath, emptyHash, expectedPlainHash)
+		}
+		return nil
+	}
+	if len(chunks) == 0 && originalSize != 0 {
+		return fmt.Errorf("restored file %s size mismatch: got 0 bytes (0 chunks), expected %d bytes", targetPath, originalSize)
+	}
+
+	scratch := &restoreScratch{}
+	defer scratch.close()
+
+	var bytesRestored int64
+	const batchSize = 10
+	plainHasher := blake3.New(32, nil)
+	maxChunkBytes := r.effectiveMaxChunkBytes()
+
+	type cachedStreamChunk struct {
+		isZero bool
+		size   int
+		data   []byte
+	}
+	remainingUses := make(map[FileChunkRef]int, len(chunks))
+	for _, c := range chunks {
+		remainingUses[c]++
+	}
+	chunkCache := make(map[FileChunkRef]cachedStreamChunk)
+	nonZeroCached := 0
+	const maxNonZeroCached = 4
+
+	writeCachedEntry := func(chunkRef FileChunkRef, entry cachedStreamChunk) error {
+		remainingUses[chunkRef]--
+		if remainingUses[chunkRef] <= 0 {
+			if !entry.isZero {
+				nonZeroCached--
+			}
+			delete(chunkCache, chunkRef)
+		}
+		if entry.isZero {
+			if bytesRestored+int64(entry.size) > originalSize {
+				return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", targetPath, bytesRestored+int64(entry.size), originalSize)
+			}
+			if err := writeZerosToWriter(dst, entry.size); err != nil {
+				return fmt.Errorf("failed to write zero chunk to output stream: %w", err)
+			}
+			writeZerosToHasher(plainHasher, entry.size)
+			bytesRestored += int64(entry.size)
+			return nil
+		}
+		if bytesRestored+int64(len(entry.data)) > originalSize {
+			return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", targetPath, bytesRestored+int64(len(entry.data)), originalSize)
+		}
+		n, err := dst.Write(entry.data)
+		if err != nil {
+			return fmt.Errorf("failed to write chunk to output stream: %w", err)
+		}
+		_, _ = plainHasher.Write(entry.data)
+		bytesRestored += int64(n)
+		return nil
+	}
+
+	decryptDecompressAndWrite := func(chunkIdx int, chunkRef FileChunkRef, ciphertext []byte) error {
+		remainingUses[chunkRef]--
+		usesLeft := remainingUses[chunkRef]
+
+		decrypted, err := r.decryptChunk(ciphertext, scratch.decryptBuf)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt chunk %d (%s): %w", chunkIdx, chunkRef.Hash, err)
+		}
+		if cap(decrypted) > cap(scratch.decryptBuf) {
+			scratch.decryptBuf = decrypted[:0]
+		}
+
+		var plaintext []byte
+		if chunkRef.Compressed {
+			dec, err := scratch.ensureZstdDecoder(maxChunkBytes)
+			if err != nil {
+				return err
+			}
+			plaintext, err = dec.DecodeAll(decrypted, scratch.decompressBuf[:0])
+			if err != nil {
+				return fmt.Errorf("failed to decompress chunk %d (%s): %w", chunkIdx, chunkRef.Hash, err)
+			}
+			if cap(plaintext) > cap(scratch.decompressBuf) {
+				scratch.decompressBuf = plaintext[:0]
+			}
+		} else {
+			if uint64(len(decrypted)) > maxChunkBytes {
+				return fmt.Errorf("chunk %d (%s) size %d exceeds maximum allowed chunk size %d", chunkIdx, chunkRef.Hash, len(decrypted), maxChunkBytes)
+			}
+			plaintext = decrypted
+		}
+
+		if bytesRestored+int64(len(plaintext)) > originalSize {
+			return fmt.Errorf("restored file %s exceeded expected size (%d > %d bytes)", targetPath, bytesRestored+int64(len(plaintext)), originalSize)
+		}
+
+		_, _ = plainHasher.Write(plaintext)
+		if isAllZeros(plaintext) {
+			if usesLeft > 0 {
+				chunkCache[chunkRef] = cachedStreamChunk{isZero: true, size: len(plaintext)}
+			}
+		} else if usesLeft > 0 && nonZeroCached < maxNonZeroCached {
+			chunkCache[chunkRef] = cachedStreamChunk{
+				size: len(plaintext),
+				data: append([]byte(nil), plaintext...),
+			}
+			nonZeroCached++
+		}
+
+		n, err := dst.Write(plaintext)
+		if err != nil {
+			return fmt.Errorf("failed to write decrypted chunk to output stream: %w", err)
+		}
+		bytesRestored += int64(n)
+		return nil
+	}
+
+	streamer, hasStreamer := r.RPCClient.(StreamingDownloader)
+
+	for i := 0; i < len(chunks); i += batchSize {
+		end := min(i+batchSize, len(chunks))
+		batchChunks := chunks[i:end]
+		nextIdx := 0
+
+		flushReady := func(pendingCipher map[string][]byte) error {
+			for nextIdx < len(batchChunks) {
+				cr := batchChunks[nextIdx]
+				if entry, ok := chunkCache[cr]; ok {
+					if err := writeCachedEntry(cr, entry); err != nil {
+						return err
+					}
+					nextIdx++
+					continue
+				}
+				if pendingCipher != nil {
+					if ct, ok := pendingCipher[cr.Hash]; ok {
+						if err := decryptDecompressAndWrite(i+nextIdx, cr, ct); err != nil {
+							return err
+						}
+						nextIdx++
+						continue
+					}
+				}
+				break
+			}
+			return nil
+		}
+
+		if err := flushReady(nil); err != nil {
+			return err
+		}
+
+		var toFetch []string
+		seenInBatch := make(map[string]struct{}, len(batchChunks)-nextIdx)
+		for _, c := range batchChunks[nextIdx:] {
+			if _, cached := chunkCache[c]; cached {
+				continue
+			}
+			if _, seen := seenInBatch[c.Hash]; seen {
+				continue
+			}
+			seenInBatch[c.Hash] = struct{}{}
+			toFetch = append(toFetch, c.Hash)
+		}
+
+		var pendingCipher map[string][]byte
+		if len(toFetch) > 0 {
+			if hasStreamer {
+				missingHashes, err := streamer.DownloadItemsStreamed(ctx, toFetch, func(hash string, ciphertext []byte) error {
+					if nextIdx < len(batchChunks) && batchChunks[nextIdx].Hash == hash {
+						if err := decryptDecompressAndWrite(i+nextIdx, batchChunks[nextIdx], ciphertext); err != nil {
+							return err
+						}
+						nextIdx++
+						for _, rem := range batchChunks[nextIdx:] {
+							if rem.Hash == hash {
+								if _, cached := chunkCache[rem]; !cached {
+									if pendingCipher == nil {
+										pendingCipher = make(map[string][]byte)
+									}
+									pendingCipher[hash] = append([]byte(nil), ciphertext...)
+									break
+								}
+							}
+						}
+						return flushReady(pendingCipher)
+					}
+					if pendingCipher == nil {
+						pendingCipher = make(map[string][]byte, len(toFetch))
+					}
+					pendingCipher[hash] = append([]byte(nil), ciphertext...)
+					return flushReady(pendingCipher)
+				})
+				if err != nil {
+					return fmt.Errorf("failed to download items from server: %w", err)
+				}
+				if len(missingHashes) > 0 {
+					return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
+				}
+			} else {
+				foundBlobs, missingHashes, err := r.RPCClient.DownloadItems(ctx, toFetch)
+				if err != nil {
+					return fmt.Errorf("failed to download items from server: %w", err)
+				}
+				if len(missingHashes) > 0 {
+					return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
+				}
+				pendingCipher = make(map[string][]byte, len(foundBlobs))
+				for _, b := range foundBlobs {
+					pendingCipher[b.Meta.Hash] = b.Data
+				}
+			}
+		}
+
+		if err := flushReady(pendingCipher); err != nil {
+			return err
+		}
+		if nextIdx < len(batchChunks) {
+			return fmt.Errorf("critical error: server said it found blob %s but didn't return data", batchChunks[nextIdx].Hash)
+		}
+	}
+
+	if bytesRestored != originalSize {
+		return fmt.Errorf("restored file %s size mismatch: got %d bytes, expected %d bytes", targetPath, bytesRestored, originalSize)
+	}
+	actualPlainHash := hex.EncodeToString(plainHasher.Sum(nil))
+	if actualPlainHash != meta.PlainHash {
+		return fmt.Errorf("restored file %s failed plaintext checksum verification: got %s, expected %s", targetPath, actualPlainHash, meta.PlainHash)
+	}
+	if r.Verbose {
+		log.Printf("Successfully streamed %s to stdout (%d bytes)", targetPath, bytesRestored)
+	}
+	return nil
 }
 
 func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath string, targetBackupID int64, baseTargetPath string, scratch *restoreScratch) error {

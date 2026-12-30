@@ -470,12 +470,16 @@ func main() {
 	isBackupListCmd := false
 	isBackupDryRun := false
 	isBackupSeal := false
+	isBackupStdin := false
+	var stdinDir, stdinFile, stdinFullPath string
 	cliOneFileSystem := false
 	if isBackupCmd {
 		backupFS := flag.NewFlagSet("backup", flag.ExitOnError)
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
 		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
+		stdinFlag := backupFS.Bool("stdin", false, "Read backup data from standard input instead of crawling filesystem directories")
+		stdinFilenameFlag := backupFS.String("stdin-filename", "", "Virtual filename/path stored in backup.db for --stdin (default '/stdin/stdin'; relative names are stored under '/stdin/')")
 		backupWaitLock := backupFS.Duration("wait-lock", effectiveWaitLock, "Maximum time to wait for an active backup.db lock (e.g. 10m, 30s; 0 = fail immediately)")
 		backupFS.BoolVar(&cliOneFileSystem, "x", false, "Do not cross filesystem mount boundaries (same as --one-file-system)")
 		backupFS.BoolVar(&cliOneFileSystem, "one-file-system", false, "Do not cross filesystem mount boundaries (-x)")
@@ -497,7 +501,25 @@ func main() {
 		extraVerbose = v > 1
 		isBackupDryRun = *dryRunFlag
 		isBackupSeal = *sealFlag
+		isBackupStdin = *stdinFlag
 		effectiveWaitLock = *backupWaitLock
+
+		if strings.TrimSpace(*stdinFilenameFlag) != "" && !isBackupStdin {
+			log.Fatalf("--stdin-filename requires --stdin")
+		}
+		if isBackupStdin && *listFlag {
+			log.Fatalf("--stdin cannot be combined with --list")
+		}
+		if isBackupStdin && len(backupArgs) > 0 {
+			log.Fatalf("--stdin cannot be combined with directory arguments (use --stdin-filename to name the stream)")
+		}
+		if isBackupStdin {
+			var pathErr error
+			stdinDir, stdinFile, stdinFullPath, pathErr = client.ResolveStdinVirtualPath(*stdinFilenameFlag)
+			if pathErr != nil {
+				log.Fatalf("Invalid --stdin-filename: %v", pathErr)
+			}
+		}
 
 		effectiveHooks := client.MergeBackupHooks(cfg.Hooks, cliPreHooks, cliPostHooks, cliOnErrorHooks, cliFinallyHooks, *noHooksFlag)
 		if !*listFlag && effectiveHooks.HasAny() {
@@ -527,6 +549,8 @@ func main() {
 
 		if *listFlag {
 			isBackupListCmd = true
+		} else if isBackupStdin {
+			// Streaming from stdin; no filesystem backup_directories required.
 		} else if len(backupArgs) >= 1 {
 			// Explicit directories provided on CLI
 			for _, dir := range backupArgs {
@@ -955,11 +979,9 @@ func main() {
 		ctx := context.Background()
 		historyFailed := false
 		for _, target := range args[1:] {
-			lookupTarget := target
-			if !filepath.IsAbs(lookupTarget) {
-				if absTarget, err := filepath.Abs(lookupTarget); err == nil {
-					lookupTarget = absTarget
-				}
+			lookupTarget, rErr := client.ResolveUserTargetWithStdinFallback(ctx, database, expandHomePath(target), 0)
+			if rErr != nil {
+				lookupTarget = target
 			}
 			if err := restorer.PrintHistory(ctx, lookupTarget); err != nil {
 				log.Printf("History lookup failed for %s: %v", target, err)
@@ -1067,8 +1089,12 @@ func main() {
 	preBackupHooksStarted := false
 	if isBackupCmd && !isBackupListCmd && !isBackupDryRun && backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
 		var hookDirs []string
-		for _, s := range backupSources {
-			hookDirs = append(hookDirs, s.Path)
+		if isBackupStdin {
+			hookDirs = []string{stdinFullPath}
+		} else {
+			for _, s := range backupSources {
+				hookDirs = append(hookDirs, s.Path)
+			}
 		}
 		backupHookEnv = client.BackupHookEnv{
 			BackupDirs:   hookDirs,
@@ -1531,17 +1557,45 @@ func main() {
 		restoreCmd := flag.NewFlagSet("restore", flag.ExitOnError)
 		backupIDPtr := restoreCmd.Int64("b", 0, "Specify a backup ID to restore from (defaults to newest)")
 		preserveSuidPtr := restoreCmd.Bool("preserve-suid", false, "Restore setuid/setgid bits on regular files when running as non-root (root restores preserve them automatically when chown succeeds)")
+		stdoutPtr := restoreCmd.Bool("stdout", false, "Stream a single restored file directly to standard output (zero local disk writes)")
 		var restoreExcludes stringSliceFlag
 		var restoreIncludes stringSliceFlag
 		restoreCmd.Var(&restoreExcludes, "exclude", "Exclude matching paths or globs from restore (repeatable; e.g. '*.iso', '**/node_modules')")
 		restoreCmd.Var(&restoreIncludes, "include", "Include only matching paths or globs in restore (repeatable; excludes take precedence)")
 		parsedArgs, _ := parseSubcommandFlags(restoreCmd, args[1:])
 		if len(parsedArgs) < 1 {
-			log.Fatalf("Usage: client restore [-b backup_id] [--preserve-suid] [--include pattern] [--exclude pattern] <file or dir> [destination_dir]")
+			log.Fatalf("Usage: client restore [-b backup_id] [--stdout] [--preserve-suid] [--include pattern] [--exclude pattern] <file or dir> [destination_dir]")
+		}
+		if *stdoutPtr {
+			if len(parsedArgs) > 1 {
+				log.Fatalf("Usage: client restore --stdout [-b backup_id] <file> (cannot specify a destination directory with --stdout)")
+			}
+			if len(restoreExcludes) > 0 || len(restoreIncludes) > 0 {
+				log.Fatalf("--include and --exclude cannot be combined with --stdout")
+			}
 		}
 
 		target := expandHomePath(parsedArgs[0])
 		targetBackupID := *backupIDPtr
+
+		ctx := context.Background()
+		absTarget, err := client.ResolveUserTargetWithStdinFallback(ctx, database, target, targetBackupID)
+		if err != nil {
+			log.Fatalf("Failed to resolve target path %s: %v", target, err)
+		}
+
+		if *stdoutPtr {
+			restorer := client.NewRestorer(database, rpcClient, dataKey, "", verbose)
+			if cfg != nil && uint64(max(0, cfg.Crypto.BlockSizeBytes)) > client.DefaultMaxDecompressedChunkBytes {
+				restorer.SetMaxChunkBytes(uint64(cfg.Crypto.BlockSizeBytes))
+			}
+			if err := restorer.RestoreToWriter(ctx, absTarget, targetBackupID, os.Stdout); err != nil {
+				log.Printf("Restore to stdout failed for %s: %v", target, err)
+				exitCode = 1
+			}
+			database.Close()
+			return
+		}
 
 		restoreDir := "restored_files"
 		if len(parsedArgs) >= 2 {
@@ -1549,12 +1603,6 @@ func main() {
 		}
 		if err := os.MkdirAll(restoreDir, 0755); err != nil {
 			log.Fatalf("Failed to create restore directory: %v", err)
-		}
-
-		ctx := context.Background()
-		absTarget, err := filepath.Abs(target)
-		if err != nil {
-			log.Fatalf("Failed to resolve absolute path for %s: %v", target, err)
 		}
 
 		var expandedExcludes []string
@@ -1606,7 +1654,7 @@ func main() {
 			if cfg.Crypto.EnableCompression != nil {
 				enableCompression = *cfg.Crypto.EnableCompression
 			}
-			report, err := client.RunBackupDryRun(context.Background(), client.DryRunOptions{
+			dryOpts := client.DryRunOptions{
 				DB:                database,
 				RPCClient:         rpcClient,
 				DataKey:           dataKey,
@@ -1623,7 +1671,12 @@ func main() {
 				BlockSizeBytes:    cfg.Crypto.BlockSizeBytes,
 				EnableCompression: enableCompression,
 				Verbose:           verbose,
-			})
+			}
+			if isBackupStdin {
+				dryOpts.StdinReader = os.Stdin
+				dryOpts.StdinVirtualPath = stdinFullPath
+			}
+			report, err := client.RunBackupDryRun(context.Background(), dryOpts)
 			if err != nil {
 				database.Close()
 				log.Fatalf("Backup dry-run failed: %v", err)
@@ -1736,7 +1789,7 @@ func main() {
 		}
 
 		var stopProgress func()
-		if verbose {
+		if verbose && !isBackupStdin {
 			stopProgress = client.StartBackupProgressReporter(context.Background(), time.Minute, crawler, prevCounts, jobChan, stats, log.Printf)
 		}
 
@@ -1748,9 +1801,21 @@ func main() {
 		// Start the CryptoPool (runs in background, consumes from jobChan, produces to uploadChan)
 		cryptoPool.Start(jobChan)
 
-		// Start the Crawler (runs in foreground, produces to jobChan)
-		// This will block until the crawler finishes walking all directories
-		crawler.Start(backupID)
+		var stdinBytes int64
+		var stdinErr error
+		if isBackupStdin {
+			if fi, statErr := os.Stdin.Stat(); statErr == nil && fi.Mode()&os.ModeCharDevice != 0 {
+				log.Printf("Reading backup stream from stdin into %s (pipe data in or press Ctrl+D for EOF)...", stdinFullPath)
+			}
+			stdinCtx, stopStdinSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			stdinBytes, stdinErr = cryptoPool.ArchiveStream(stdinCtx, os.Stdin, backupID, stdinDir, stdinFile, time.Now())
+			stopStdinSig()
+			close(jobChan)
+		} else {
+			// Start the Crawler (runs in foreground, produces to jobChan)
+			// This will block until the crawler finishes walking all directories
+			crawler.Start(backupID)
+		}
 
 		// Wait for CryptoPool to finish processing all jobs
 		cryptoPool.Wait()
@@ -1770,6 +1835,38 @@ func main() {
 
 		if stopProgress != nil {
 			stopProgress()
+		}
+
+		if isBackupStdin && (stdinErr != nil || uploader.FailedBatches() > 0 || len(uploader.FailedHashes()) > 0) {
+			if stdinErr != nil {
+				log.Printf("Stdin backup aborted: %v", stdinErr)
+			} else {
+				log.Printf("Stdin backup failed during upload (failed batches=%d, failed chunks=%d).", uploader.FailedBatches(), len(uploader.FailedHashes()))
+			}
+			_, _ = uploader.RollbackFailedUploads()
+			delCh := make(chan db.DBResult, 1)
+			dbJobChan <- db.DBJob{
+				Query:      "DELETE FROM backups WHERE id = ?",
+				Args:       []interface{}{backupID},
+				ResultChan: delCh,
+			}
+			<-delCh
+			close(dbJobChan)
+			<-dbWriterDone
+			database.Close()
+
+			if backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
+				backupHookEnv.BackupStatus = "failed"
+				if stdinErr != nil {
+					backupHookEnv.HookError = stdinErr.Error()
+				} else {
+					backupHookEnv.HookError = fmt.Sprintf("stdin upload failed (failed batches=%d, failed chunks=%d)", uploader.FailedBatches(), len(uploader.FailedHashes()))
+				}
+				_ = backupHookRunner.RunOnError(context.Background(), backupHookEnv)
+				_ = backupHookRunner.RunFinally(context.Background(), backupHookEnv)
+			}
+			exitCode = 1
+			return
 		}
 
 		if skippedTorn := cryptoPool.SkippedTornFiles(); skippedTorn > 0 {
@@ -1807,7 +1904,9 @@ func main() {
 		// Print performance summary
 		stats.PrintSummary()
 
-		if verbose {
+		if isBackupStdin {
+			fmt.Printf("Archived stdin stream -> %s (%s, backup #%d).\n", stdinFullPath, formatHumanBytes(uint64(max(0, stdinBytes))), backupID)
+		} else if verbose {
 			m := crawler.Metrics()
 			if m.SkippedCacheDirs > 0 {
 				fmt.Printf("Skipped %d cache-tagged directory(ies) (CACHEDIR.TAG / .nobackup).\n", m.SkippedCacheDirs)
@@ -1866,11 +1965,16 @@ func main() {
 		}
 
 		if backupHookRunner != nil && backupHookRunner.Hooks.HasAny() {
-			m := crawler.Metrics()
+			if isBackupStdin {
+				backupHookEnv.FilesTotal = 1
+				backupHookEnv.FilesChanged = 1
+			} else {
+				m := crawler.Metrics()
+				backupHookEnv.FilesTotal = m.TotalFiles()
+				backupHookEnv.FilesChanged = m.NewFiles + m.ChangedFiles
+			}
 			backupHookEnv.BackupID = backupID
 			backupHookEnv.BackupStatus = finalStatus
-			backupHookEnv.FilesTotal = m.TotalFiles()
-			backupHookEnv.FilesChanged = m.NewFiles + m.ChangedFiles
 			backupHookEnv.FilesUploaded = stats.FilesUploaded.Load()
 			backupHookEnv.BytesUploaded = stats.BytesUploaded.Load()
 
@@ -2716,14 +2820,17 @@ func hasHelpFlag(subArgs []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch cmd {
 	case "backup":
-		fmt.Println("Usage: client [global options] backup [-v|-vv] [-x|--one-file-system] [--exclude path] [--pre-hook cmd] [--post-hook cmd] [--on-error-hook cmd] [--finally-hook cmd] [--no-hooks] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
-		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
+		fmt.Println("Usage: client [global options] backup [-v|-vv] [-x|--one-file-system] [--exclude path] [--pre-hook cmd] [--post-hook cmd] [--on-error-hook cmd] [--finally-hook cmd] [--no-hooks] [--stdin [--stdin-filename name]] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
+		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server,")
+		fmt.Println("or stream data directly from standard input with --stdin (zero local scratch disk).")
 		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
 		fmt.Println("\nOptions:")
 		fmt.Println("  -v                      Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
 		fmt.Println("  -vv                     Extra verbose per-file and per-batch logging (same as -v -v)")
 		fmt.Println("  -x, --one-file-system   Do not cross filesystem mount boundaries")
 		fmt.Println("  --exclude string        Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
+		fmt.Println("  --stdin                 Read backup stream from standard input instead of crawling directories")
+		fmt.Println("  --stdin-filename string Virtual path/filename in backup.db for --stdin (default '/stdin/stdin'; relative names go under '/stdin/')")
 		fmt.Println("  --pre-hook string       Shell command to run before backup starts (repeatable; runs after hooks.pre_backup in client.yaml)")
 		fmt.Println("  --post-hook string      Shell command to run after a clean backup completes (repeatable; runs after hooks.post_backup)")
 		fmt.Println("  --on-error-hook string  Shell command to run if a pre-hook, backup, or post-hook fails (repeatable)")
@@ -2737,6 +2844,7 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("\nExamples:")
 		fmt.Println("  client backup /path/to/folder")
 		fmt.Println("  client backup ~ --exclude ~/models --exclude .cache")
+		fmt.Println("  pg_dump mydb | client backup --stdin --stdin-filename postgres/mydb.sql")
 		fmt.Println("  client backup --seal /path/to/folder")
 		fmt.Println("  client backup --dry-run /path/to/folder")
 		fmt.Println("  client backup                  # back up backup_directories from client.yaml")
@@ -2790,10 +2898,11 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  client check --read-data       # full end-to-end cryptographic verification of all chunks")
 		return true
 	case "restore":
-		fmt.Println("Usage: client [global options] restore [-b backup_id] [--preserve-suid] [--include pattern] [--exclude pattern] <file_or_dir> [destination_dir]")
+		fmt.Println("Usage: client [global options] restore [-b backup_id] [--stdout] [--preserve-suid] [--include pattern] [--exclude pattern] <file_or_dir> [destination_dir]")
 		fmt.Println("\nDownload, decrypt, and restore a file or directory from the server.")
 		fmt.Println("\nOptions:")
 		fmt.Println("  -b int             Backup ID to restore from (0 = newest)")
+		fmt.Println("  --stdout           Stream a single regular file directly to stdout (zero local disk writes; logs go to stderr)")
 		fmt.Println("  --preserve-suid    Restore setuid/setgid bits on regular files when running as non-root")
 		fmt.Println("  --include string   Include only matching paths or globs (repeatable; e.g. '*.pdf', 'docs', '**/src/*.go')")
 		fmt.Println("  --exclude string   Exclude matching paths or globs (repeatable; e.g. '*.iso', '**/node_modules'; takes precedence over --include)")

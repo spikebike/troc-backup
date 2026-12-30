@@ -32,6 +32,8 @@ type DryRunOptions struct {
 	BlockSizeBytes    int
 	EnableCompression bool
 	Verbose           bool
+	StdinReader       io.Reader // Optional: when non-nil, stream stdin instead of crawling Sources
+	StdinVirtualPath  string    // Virtual path for StdinReader (resolved via ResolveStdinVirtualPath)
 }
 
 // DryRunReport summarizes what a real backup would find and upload,
@@ -247,16 +249,54 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	}
 
 	// Execute pipeline
-	cryptoPool.Start(jobChan)
-	crawler.Start(0)
-	cryptoPool.Wait()
+	var stdinErr error
+	var stdinBytes int64
+	var stdinDir, stdinFile string
+	if opts.StdinReader != nil {
+		var pathErr error
+		stdinDir, stdinFile, _, pathErr = ResolveStdinVirtualPath(opts.StdinVirtualPath)
+		if pathErr != nil {
+			close(uploadChan)
+			close(archiveChan)
+			offerWG.Wait()
+			<-archiveDone
+			return nil, pathErr
+		}
+		cryptoPool.Start(jobChan)
+		stdinBytes, stdinErr = cryptoPool.ArchiveStream(ctx, opts.StdinReader, 0, stdinDir, stdinFile, time.Now())
+		close(jobChan)
+		cryptoPool.Wait()
+	} else {
+		cryptoPool.Start(jobChan)
+		crawler.Start(0)
+		cryptoPool.Wait()
+	}
 	close(uploadChan)
 	close(archiveChan)
 	offerWG.Wait()
 	<-archiveDone
 
-	report.Crawl = crawler.Metrics()
-	report.TopChurnByFiles, report.TopChurnByBytes = crawler.TopChurnDirs(10)
+	if stdinErr != nil {
+		return nil, stdinErr
+	}
+
+	if opts.StdinReader != nil {
+		if opts.DB != nil {
+			if _, err := GetFileIDByPathAndName(opts.DB, ctx, stdinDir, stdinFile); err == nil {
+				report.Crawl.ChangedFiles = 1
+				report.Crawl.ChangedBytes = stdinBytes
+			} else {
+				report.Crawl.NewFiles = 1
+				report.Crawl.NewBytes = stdinBytes
+			}
+		} else {
+			report.Crawl.NewFiles = 1
+			report.Crawl.NewBytes = stdinBytes
+		}
+	} else {
+		report.Crawl = crawler.Metrics()
+		report.TopChurnByFiles, report.TopChurnByBytes = crawler.TopChurnDirs(10)
+	}
 	for _, fr := range fileRecords {
 		needsUpload := false
 		for _, h := range fr.chunkHashes {

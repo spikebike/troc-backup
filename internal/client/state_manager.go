@@ -87,7 +87,14 @@ func (s *StateManager) processArchive(archive FileArchive) {
 	}
 
 	// 1. Insert/Update File
-	fileID, err := insertFile(s.DBJobChan, dirID, archive.FileName)
+	var fileID int64
+	var err error
+	if archive.IsStdin {
+		ensureStdinDirectorySnapshot(s.DB, s.DBJobChan, archive.DirPath, archive.BackupID, archive.Mtime, archive.MtimeNs, archive.UID, archive.GID)
+		fileID, err = insertStdinFile(s.DBJobChan, dirID, archive.FileName)
+	} else {
+		fileID, err = insertFile(s.DBJobChan, dirID, archive.FileName)
+	}
 	if err != nil || fileID == 0 {
 		log.Printf("StateManager error inserting file %s: %v", archive.FileName, err)
 		return

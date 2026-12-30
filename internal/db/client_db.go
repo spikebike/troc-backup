@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS files (
     last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
     deleted BOOLEAN DEFAULT 0,
     deleted_at DATETIME,
+    is_stdin BOOLEAN NOT NULL DEFAULT 0,
     FOREIGN KEY(dir_id) REFERENCES directories(id),
     UNIQUE(dir_id, filename)
 );

@@ -618,3 +618,65 @@ func TestBackupHooksCLIE2E(t *testing.T) {
 		t.Fatalf("expected 0 backup rows after aborted pre-hook, got %d", backupCount)
 	}
 }
+
+func runCLISubprocessWithStdin(t *testing.T, stdinData []byte, cliArgs ...string) (string, int) {
+	t.Helper()
+	cmdArgs := append([]string{"-test.run=^TestCLIHelperProcess$", "--"}, cliArgs...)
+	cmd := exec.Command(os.Args[0], cmdArgs...)
+	cmd.Env = append(os.Environ(), "TBR_CLI_HELPER_PROCESS=1")
+	if stdinData != nil {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return string(out), exitErr.ExitCode()
+		}
+		t.Fatalf("failed to run CLI subprocess: %v", err)
+	}
+	return string(out), 0
+}
+
+func TestBackupStdinAndRestoreStdoutCLI(t *testing.T) {
+	tmp := t.TempDir()
+	mnemonic, err := crypto.GenerateMnemonic()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic: %v", err)
+	}
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	dbPath := filepath.Join(tmp, "backup.db")
+	if err := os.WriteFile(cfgPath, []byte("mnemonic: \""+mnemonic+"\"\n"), 0600); err != nil {
+		t.Fatalf("write client.yaml: %v", err)
+	}
+
+	// 1. Validation errors.
+	if out, code := runCLISubprocessWithStdin(t, nil, "-config", cfgPath, "-db", dbPath, "backup", "--stdin-filename", "db.sql"); code == 0 || !strings.Contains(out, "--stdin-filename requires --stdin") {
+		t.Fatalf("expected error for --stdin-filename without --stdin (code=%d):\n%s", code, out)
+	}
+	if out, code := runCLISubprocessWithStdin(t, nil, "-config", cfgPath, "-db", dbPath, "backup", "--stdin", tmp); code == 0 || !strings.Contains(out, "cannot be combined with directory arguments") {
+		t.Fatalf("expected error for --stdin with dir arg (code=%d):\n%s", code, out)
+	}
+	if out, code := runCLISubprocessWithStdin(t, nil, "-config", cfgPath, "-db", dbPath, "-fake-upload", "restore", "--stdout", "/stdin/db.sql", tmp); code == 0 || !strings.Contains(out, "cannot specify a destination directory with --stdout") {
+		t.Fatalf("expected error for restore --stdout with dest dir (code=%d):\n%s", code, out)
+	}
+
+	// 2. Pipe real payload into `client backup --stdin --stdin-filename postgres/mydb.sql`.
+	payload := []byte("-- SQL dump header\nCREATE TABLE items (id INT);\nINSERT INTO items VALUES (1), (2), (3);\n")
+	out, code := runCLISubprocessWithStdin(t, payload, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", "--stdin", "--stdin-filename", "postgres/mydb.sql")
+	if code != 0 {
+		t.Fatalf("backup --stdin failed (code=%d):\n%s", code, out)
+	}
+	if !strings.Contains(out, "/stdin/postgres/mydb.sql") {
+		t.Fatalf("expected backup --stdin summary to report /stdin/postgres/mydb.sql:\n%s", out)
+	}
+
+	// 3. Verify `client ls` and `client history postgres/mydb.sql` (shorthand fallback!) find it.
+	lsOut, lsCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "ls")
+	if lsCode != 0 || !strings.Contains(lsOut, "/stdin/postgres/mydb.sql") {
+		t.Fatalf("expected client ls to show /stdin/postgres/mydb.sql (code=%d):\n%s", lsCode, lsOut)
+	}
+	histOut, histCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "history", "postgres/mydb.sql")
+	if histCode != 0 || !strings.Contains(histOut, "Version History for mydb.sql") || !strings.Contains(histOut, "88") {
+		t.Fatalf("expected client history shorthand 'postgres/mydb.sql' to resolve /stdin/postgres/mydb.sql (code=%d):\n%s", histCode, histOut)
+	}
+}

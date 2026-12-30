@@ -111,7 +111,7 @@ func listMountSnapshots(ctx context.Context, database *sql.DB) ([]mountSnapshotI
 	rows, err := database.QueryContext(ctx, `
 		SELECT id, start_time
 		FROM backups
-		WHERE status != 'running'
+		WHERE status NOT IN ('running', 'failed')
 		ORDER BY id ASC
 	`)
 	if err != nil {
@@ -137,7 +137,7 @@ func getMountSnapshot(ctx context.Context, database *sql.DB, backupID int64) (mo
 	err := database.QueryRowContext(ctx, `
 		SELECT id, start_time
 		FROM backups
-		WHERE id = ? AND status != 'running'
+		WHERE id = ? AND status NOT IN ('running', 'failed')
 	`, backupID).Scan(&s.ID, &s.StartTime)
 	if err != nil {
 		return s, err

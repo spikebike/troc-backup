@@ -70,6 +70,7 @@ type FileArchive struct {
 	Inode         uint64
 	PlainHash     string
 	SymlinkTarget string
+	IsStdin       bool
 	Chunks        []ChunkArchive
 }
 
@@ -281,7 +282,8 @@ type largeFileState struct {
 func (s *largeFileState) recordChunk(ca ChunkArchive) {
 	s.mu.Lock()
 	if ca.Sequence >= len(s.chunks) {
-		grown := make([]ChunkArchive, ca.Sequence+1)
+		newCap := max(ca.Sequence+1, max(16, cap(s.chunks)*2))
+		grown := make([]ChunkArchive, ca.Sequence+1, newCap)
 		copy(grown, s.chunks)
 		s.chunks = grown
 	}
