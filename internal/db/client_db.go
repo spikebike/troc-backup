@@ -96,6 +96,12 @@ CREATE TABLE IF NOT EXISTS file_blobs (
     PRIMARY KEY(version_id, sequence)
 );
 
+CREATE TABLE IF NOT EXISTS pinned_paths (
+    path TEXT PRIMARY KEY,
+    all_versions BOOLEAN NOT NULL DEFAULT 0,
+    pinned_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 
 -- Indexes for fast lookups during directory crawls and syncs.
 -- Note: directories(full_path) already has an implicit UNIQUE auto-index, so no

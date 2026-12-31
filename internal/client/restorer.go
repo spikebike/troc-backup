@@ -372,6 +372,9 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	hasFilters := len(includes) > 0 || len(excludes) > 0
 
 	count, err := CheckRestorableFile(r.DB, ctx, dirPath, fileName, targetBackupID)
+	if err == nil && count == 0 && targetBackupID == 0 {
+		count, err = CheckPinnedRestorableFile(r.DB, ctx, dirPath, fileName)
+	}
 	if err == nil && count > 0 {
 		if hasFilters && !shouldRestoreFilteredFile(cleanTarget, includes, excludes) {
 			return fmt.Errorf("no files matched %s after applying include/exclude filters", targetPath)
@@ -387,6 +390,18 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 	dirsToRestore, err := FindRestorableDirectories(r.DB, ctx, targetPath, targetBackupID)
 	if err != nil {
 		return fmt.Errorf("query restorable directories: %w", err)
+	}
+	if len(restorableEntries) == 0 && len(dirsToRestore) == 0 && targetBackupID == 0 {
+		// Fallback for deleted-but-pinned directories so users can restore a pinned
+		// archive directly without having to look up the pre-deletion backup ID.
+		restorableEntries, err = FindPinnedRestorableFiles(r.DB, ctx, targetPath)
+		if err != nil {
+			return fmt.Errorf("query pinned restorable files: %w", err)
+		}
+		dirsToRestore, err = FindPinnedRestorableDirectories(r.DB, ctx, targetPath)
+		if err != nil {
+			return fmt.Errorf("query pinned restorable directories: %w", err)
+		}
 	}
 	if len(restorableEntries) == 0 && len(dirsToRestore) == 0 {
 		return fmt.Errorf("no files found matching %s", targetPath)
@@ -724,6 +739,11 @@ func (r *Restorer) RestoreToWriter(ctx context.Context, targetPath string, targe
 	}
 
 	meta, err := GetFileVersionMeta(r.DB, ctx, fileID, targetBackupID)
+	if err == sql.ErrNoRows && targetBackupID == 0 {
+		if pinned, _, pErr := IsPathPinned(ctx, r.DB, cleanPath); pErr == nil && pinned {
+			meta, err = GetLatestContentVersionMeta(r.DB, ctx, fileID)
+		}
+	}
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("no version found for %s at or before backup %d", targetPath, targetBackupID)
@@ -998,6 +1018,11 @@ func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath stri
 
 	// Fetch the specific or latest version of this file
 	meta, err := GetFileVersionMeta(r.DB, ctx, fileID, targetBackupID)
+	if err == sql.ErrNoRows && targetBackupID == 0 {
+		if pinned, _, pErr := IsPathPinned(ctx, r.DB, filepath.Clean(relativePath)); pErr == nil && pinned {
+			meta, err = GetLatestContentVersionMeta(r.DB, ctx, fileID)
+		}
+	}
 	versionID := meta.VersionID
 	originalSize := meta.OriginalSize
 	fileMtime := meta.Mtime

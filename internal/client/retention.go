@@ -56,6 +56,8 @@ type PruneOptions struct {
 type PrunePlan struct {
 	TotalFilesEvaluated   int
 	KeptVersions          int
+	PinnedFiles           int
+	PinnedVersions        int
 	ExpiredVersionIDs     []int64
 	ExpiredTombstoneIDs   []int64
 	ExpiredDeletedFileIDs []int64
@@ -69,6 +71,8 @@ type PruneResult struct {
 	DryRun               bool
 	TotalFilesEvaluated  int
 	KeptVersions         int
+	PinnedFiles          int
+	PinnedVersions       int
 	ExpiredVersions      int
 	ExpiredDeletedFiles  int
 	ServerBlobsChecked   int
@@ -77,9 +81,12 @@ type PruneResult struct {
 }
 
 type retentionFileRow struct {
-	id        int64
-	deleted   bool
-	deletedAt time.Time
+	id             int64
+	fullPath       string
+	deleted        bool
+	deletedAt      time.Time
+	pinned         bool
+	pinAllVersions bool
 }
 
 type retentionVersionRow struct {
@@ -218,24 +225,66 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 		now = now.UTC()
 	}
 
-	// 1. Load all files (id, deleted, deleted_at).
-	fileRows, err := database.QueryContext(ctx, `SELECT id, deleted, deleted_at FROM files`)
+	// 0. Load pinned path rules (if any) so pinned files and directories are
+	//    exempted from keep_deleted_days expiration (and GFS aging when all_versions=1).
+	pinRules, err := LoadPinnedPaths(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+
+	// 1a. Load all directories first so file full paths can be resolved without a JOIN.
+	dirRows, err := database.QueryContext(ctx, `SELECT id, full_path, deleted, deleted_at FROM directories`)
+	if err != nil {
+		return nil, fmt.Errorf("query directories for retention: %w", err)
+	}
+	dirs := make(map[int64]retentionFileRow)
+	for dirRows.Next() {
+		var id int64
+		var fullPath string
+		var deleted bool
+		var rawDeletedAt any
+		if err := dirRows.Scan(&id, &fullPath, &deleted, &rawDeletedAt); err != nil {
+			dirRows.Close()
+			return nil, fmt.Errorf("scan directory row: %w", err)
+		}
+		dirPinned, dirAllVer := matchDirPin(pinRules, fullPath)
+		dirs[id] = retentionFileRow{
+			id:             id,
+			fullPath:       fullPath,
+			deleted:        deleted,
+			deletedAt:      parseSQLiteTimestamp(rawDeletedAt),
+			pinned:         dirPinned,
+			pinAllVersions: dirAllVer,
+		}
+	}
+	dirRows.Close()
+
+	// 1b. Load all files (id, dir_id, filename, deleted, deleted_at).
+	fileRows, err := database.QueryContext(ctx, `SELECT id, dir_id, filename, deleted, deleted_at FROM files`)
 	if err != nil {
 		return nil, fmt.Errorf("query files for retention: %w", err)
 	}
 	files := make(map[int64]retentionFileRow)
 	for fileRows.Next() {
-		var id int64
+		var id, dirID int64
+		var filename string
 		var deleted bool
 		var rawDeletedAt any
-		if err := fileRows.Scan(&id, &deleted, &rawDeletedAt); err != nil {
+		if err := fileRows.Scan(&id, &dirID, &filename, &deleted, &rawDeletedAt); err != nil {
 			fileRows.Close()
 			return nil, fmt.Errorf("scan file row: %w", err)
 		}
+		var pinned, pinAllVer bool
+		if len(pinRules) > 0 {
+			fullFilePath := joinManifestPath(dirs[dirID].fullPath, filename)
+			pinned, pinAllVer = matchFilePin(pinRules, fullFilePath)
+		}
 		files[id] = retentionFileRow{
-			id:        id,
-			deleted:   deleted,
-			deletedAt: parseSQLiteTimestamp(rawDeletedAt),
+			id:             id,
+			deleted:        deleted,
+			deletedAt:      parseSQLiteTimestamp(rawDeletedAt),
+			pinned:         pinned,
+			pinAllVersions: pinAllVer,
 		}
 	}
 	fileRows.Close()
@@ -284,8 +333,13 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 			}
 		}
 
-		// Deleted file older than keep_deleted_days: expire all versions, tombstones, & file row.
-		if !policy.KeepAll && f.deleted && policy.KeepDeletedDays > 0 && !f.deletedAt.IsZero() && now.Sub(f.deletedAt) > deleteCutoff {
+		if f.pinned {
+			plan.PinnedFiles++
+		}
+
+		// Deleted file older than keep_deleted_days: expire all versions, tombstones, & file row
+		// (unless pinned or keep_all is enabled).
+		if !f.pinned && !policy.KeepAll && f.deleted && policy.KeepDeletedDays > 0 && !f.deletedAt.IsZero() && now.Sub(f.deletedAt) > deleteCutoff {
 			for _, v := range contentVersions {
 				plan.ExpiredVersionIDs = append(plan.ExpiredVersionIDs, v.id)
 				expiredSet[v.id] = true
@@ -298,7 +352,15 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 			continue
 		}
 
-		keepMask := selectKeptVersions(contentVersions, f.deleted, policy)
+		var keepMask []bool
+		if f.pinAllVersions {
+			keepMask = make([]bool, len(contentVersions))
+			for i := range keepMask {
+				keepMask[i] = true
+			}
+		} else {
+			keepMask = selectKeptVersions(contentVersions, f.deleted && !f.pinned, policy)
+		}
 		keptForFile := 0
 		var oldestKeptVerID int64
 		for i, v := range contentVersions {
@@ -313,13 +375,16 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 				expiredSet[v.id] = true
 			}
 		}
+		if f.pinned {
+			plan.PinnedVersions += keptForFile
+		}
 		if f.deleted && keptForFile == 0 {
 			for _, tID := range tombstoneIDs {
 				plan.ExpiredTombstoneIDs = append(plan.ExpiredTombstoneIDs, tID)
 				expiredSet[tID] = true
 			}
 			plan.ExpiredDeletedFileIDs = append(plan.ExpiredDeletedFileIDs, fileID)
-		} else if !policy.KeepAll && oldestKeptVerID > 0 {
+		} else if !policy.KeepAll && !f.pinAllVersions && oldestKeptVerID > 0 {
 			// Any tombstone older than the oldest kept content version has no earlier
 			// content version left to mask and can be cleaned up safely.
 			for _, tID := range tombstoneIDs {
@@ -331,28 +396,7 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 		}
 	}
 
-	// 3. Evaluate directory metadata snapshots & deleted directories under the same GFS policy.
-	dirRows, err := database.QueryContext(ctx, `SELECT id, deleted, deleted_at FROM directories`)
-	if err != nil {
-		return nil, fmt.Errorf("query directories for retention: %w", err)
-	}
-	dirs := make(map[int64]retentionFileRow)
-	for dirRows.Next() {
-		var id int64
-		var deleted bool
-		var rawDeletedAt any
-		if err := dirRows.Scan(&id, &deleted, &rawDeletedAt); err != nil {
-			dirRows.Close()
-			return nil, fmt.Errorf("scan directory row: %w", err)
-		}
-		dirs[id] = retentionFileRow{
-			id:        id,
-			deleted:   deleted,
-			deletedAt: parseSQLiteTimestamp(rawDeletedAt),
-		}
-	}
-	dirRows.Close()
-
+	// 3. Evaluate directory metadata snapshots & deleted directories under the same GFS/pin policy.
 	dirSnapRows, err := database.QueryContext(ctx, `
 		SELECT db.id, db.dir_id, COALESCE(b.start_time, db.completed_at), db.deleted
 		FROM directory_backups db
@@ -389,7 +433,7 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 			}
 		}
 
-		if !policy.KeepAll && d.deleted && policy.KeepDeletedDays > 0 && !d.deletedAt.IsZero() && now.Sub(d.deletedAt) > deleteCutoff {
+		if !d.pinned && !policy.KeepAll && d.deleted && policy.KeepDeletedDays > 0 && !d.deletedAt.IsZero() && now.Sub(d.deletedAt) > deleteCutoff {
 			for _, s := range contentSnaps {
 				plan.ExpiredDirBackupIDs = append(plan.ExpiredDirBackupIDs, s.id)
 			}
@@ -398,7 +442,15 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 			continue
 		}
 
-		keepMask := selectKeptVersions(contentSnaps, d.deleted, policy)
+		var keepMask []bool
+		if d.pinAllVersions {
+			keepMask = make([]bool, len(contentSnaps))
+			for i := range keepMask {
+				keepMask[i] = true
+			}
+		} else {
+			keepMask = selectKeptVersions(contentSnaps, d.deleted && !d.pinned, policy)
+		}
 		keptForDir := 0
 		var oldestKeptID int64
 		for i, s := range contentSnaps {
@@ -414,7 +466,7 @@ func PlanRetention(ctx context.Context, database *sql.DB, policy RetentionPolicy
 		if d.deleted && keptForDir == 0 {
 			plan.ExpiredDirBackupIDs = append(plan.ExpiredDirBackupIDs, tombstoneIDs...)
 			plan.ExpiredDeletedDirIDs = append(plan.ExpiredDeletedDirIDs, dirID)
-		} else if !policy.KeepAll && oldestKeptID > 0 {
+		} else if !policy.KeepAll && !d.pinAllVersions && oldestKeptID > 0 {
 			for _, tID := range tombstoneIDs {
 				if tID < oldestKeptID {
 					plan.ExpiredDirBackupIDs = append(plan.ExpiredDirBackupIDs, tID)
@@ -551,6 +603,8 @@ func ExecutePrune(ctx context.Context, database *sql.DB, rpcClient RPCClient, po
 		DryRun:              opts.DryRun,
 		TotalFilesEvaluated: plan.TotalFilesEvaluated,
 		KeptVersions:        plan.KeptVersions,
+		PinnedFiles:         plan.PinnedFiles,
+		PinnedVersions:      plan.PinnedVersions,
 		ExpiredVersions:     len(plan.ExpiredVersionIDs),
 		ExpiredDeletedFiles: len(plan.ExpiredDeletedFileIDs),
 		ServerBlobsChecked:  len(serverHashes),

@@ -129,11 +129,12 @@ Download a special recovery blob for this client's identity from the server, ver
 
 ### ls
 ```
-client ls [-b backup_id] [-a] [path_prefix]
+client ls [-b backup_id] [-a] [--pinned] [path_prefix]
 ```
-List backed-up files recorded in local `backup.db` (**offline** — no server connection required), showing each file's latest Backup ID, version count, size, modification time, active/deleted status, and full path.
+List backed-up files recorded in local `backup.db` (**offline** — no server connection required), showing each file's latest Backup ID, version count, size, modification time, active/deleted/pinned status, and full path.
 - `-b <id>`: list files as they existed at backup `#id`.
 - `-a`: include deleted files when listing the latest state.
+- `--pinned`: show only pinned files (automatically includes deleted pinned files).
 - `path_prefix`: optional substring/directory filter (e.g., `/home/alice/docs`).
 
 ### diff
@@ -223,9 +224,24 @@ See [FUSE_MOUNT.md](FUSE_MOUNT.md) for architecture, lazy B-tree indexing, and c
 
 ### status
 ```
-client status
+client status [--offline]
 ```
-Display server runtime metrics and P2P swarm state: uptime, peer counts (trusted vs required for full replication, plus adopting and rejected counts), sealed shard replication breakdown (fully replicated, partially replicated, and awaiting peers), partial open shard fill level (`queued / target` with remaining bytes and idle/max-age auto-seal countdown), and hosted peer shard count.
+Display local `backup.db` manifest totals (completed backups, active files, retained deleted files, total retained deduplicated encrypted storage, and **pinned storage**) alongside server runtime metrics and P2P swarm state: uptime, peer counts (trusted vs required for full replication, plus adopting and rejected counts), sealed shard replication breakdown (fully replicated, partially replicated, and awaiting peers), partial open shard fill level (`queued / target` with remaining bytes and idle/max-age auto-seal countdown), and hosted peer shard count.
+- `--offline`: display only the local `backup.db` manifest and pinned storage summary without connecting to the server (no admin credentials or network connection required).
+
+### pin / unpin
+```
+client pin [--all-versions] <path> [path2 ...]
+client pin --list
+client unpin <path> [path2 ...]
+```
+Protect specific backed-up files or directories in local `backup.db` from `client prune` (and `auto_prune: true`) garbage collection — even after you delete those files/directories from your local disk and `retention.keep_deleted_days` has elapsed. Because Troc tracks retention per file and per directory rather than per opaque whole-machine snapshot, pinning a deleted directory retains **only** that directory's chunks on the server with zero collateral storage bloat from unrelated files in the same backup.
+- **Works before or after local deletion:** Pin a directory before running `rm -rf`, or any time afterward before `client prune` expires it.
+- **Default (`latest` mode):** Exempts `<path>` (and all subdirectories/files beneath it, including empty directories) from `keep_deleted_days` expiration and retains at least the latest pre-deletion version of every file forever while allowing older intermediate edits to age under normal GFS rules.
+- `--all-versions`: exempts `<path>` from both `keep_deleted_days` and GFS version aging, retaining **every** historical version forever.
+- `--list` (`-l`): offline table of all pinned paths showing mode (`latest` / `all-versions`), state (`active` / `deleted`), matched files, pinned versions, logical size, deduplicated encrypted storage, and global `Total Pinned` summary.
+- **Seamless restore:** Restoring a deleted-and-pinned file or directory (`client restore ~/old-project ./restored` or `client restore --stdout ~/old-project/file`) works directly without needing `-b <backup_id>`, while restoring a live parent directory (`client restore ~ ./restored`) still restores only currently active files.
+- `unpin <path>`: removes pin protection so standard GFS and `keep_deleted_days` retention resume on the next `client prune`.
 
 ### prune
 ```
@@ -235,7 +251,7 @@ Apply Grandfather-Father-Son (GFS) version retention rules from `retention:` in 
 - `--dry-run`: preview how many versions, deleted files, and server blobs would be pruned without modifying `backup.db` or deleting anything on the server.
 - `--keep-all`: preserve all historical versions and only prune truly orphaned server blobs.
 - Any `--keep-*` flag overrides the corresponding setting from `client.yaml` for that run.
-- Live (non-deleted) files always keep at least their latest version, and if the server rejects deletion (e.g. `storage.disable_client_delete: true`), `backup.db` is left untouched.
+- Live (non-deleted) files always keep at least their latest version, pinned paths (see `client pin --list`) are protected from `keep_deleted_days` expiration (and from GFS aging under `--all-versions`), and if the server rejects deletion (e.g. `storage.disable_client_delete: true`), `backup.db` is left untouched.
 
 ### reset
 ```

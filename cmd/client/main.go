@@ -304,6 +304,8 @@ func main() {
 	isHistoryCmd := (command == "history")
 	isChurnCmd := (command == "churn")
 	isBackupCmd := (command == "backup")
+	isPinCmd := (command == "pin")
+	isUnpinCmd := (command == "unpin")
 	isPruneCmd := (command == "prune")
 	isResetCmd := (command == "reset")
 	isAddPeerCmd := (command == "addpeer")
@@ -380,8 +382,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isCheckCmd && !isVerifyCmd && !isRestoreCmd && !isMountCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, diff, check, verify, restore, mount, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isDiffCmd && !isCheckCmd && !isVerifyCmd && !isRestoreCmd && !isMountCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPinCmd && !isUnpinCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, pin, unpin, ls, diff, check, verify, restore, mount, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
 	}
 
 	var mountPoint string
@@ -465,6 +467,28 @@ func main() {
 		for _, a := range args[1:] {
 			if a == "--dry-run" || a == "-dry-run" {
 				isPruneDryRun = true
+			}
+		}
+	}
+	isPinList := false
+	if isPinCmd {
+		for _, a := range args[1:] {
+			if a == "--" {
+				break
+			}
+			if a == "--list" || a == "-list" || a == "-l" {
+				isPinList = true
+			}
+		}
+	}
+	isStatusOffline := false
+	if isStatusCmd {
+		for _, a := range args[1:] {
+			if a == "--" {
+				break
+			}
+			if a == "--offline" || a == "-offline" {
+				isStatusOffline = true
 			}
 		}
 	}
@@ -653,28 +677,21 @@ func main() {
 		}
 	}
 
-	if isPruneCmd {
-		for i, a := range args[1:] {
-			if a == "--wait-lock" || a == "-wait-lock" {
-				if i+2 < len(args) {
-					if d, dErr := time.ParseDuration(args[i+2]); dErr == nil {
-						effectiveWaitLock = d
-					}
-				}
-			} else if strings.HasPrefix(a, "--wait-lock=") || strings.HasPrefix(a, "-wait-lock=") {
-				if idx := strings.IndexByte(a, '='); idx >= 0 {
-					if d, dErr := time.ParseDuration(a[idx+1:]); dErr == nil {
-						effectiveWaitLock = d
-					}
-				}
+	if isPruneCmd || isPinCmd || isUnpinCmd {
+		if rawWait := extractSubcommandFlagValue(args[1:], "wait-lock"); rawWait != "" {
+			if d, dErr := time.ParseDuration(rawWait); dErr == nil {
+				effectiveWaitLock = d
 			}
 		}
 	}
 
 	// Acquire an exclusive kernel flock (<sqlite_path>.lock) before opening or mutating
-	// backup.db on write commands (backup, prune, reset) so overlapping cron/systemd runs
-	// exit cleanly instead of racing on backup.db, while read-only commands stay non-blocking.
+	// backup.db on write commands (backup, pin, unpin, prune, reset) so overlapping
+	// cron/systemd runs exit cleanly instead of racing on backup.db, while read-only
+	// commands stay non-blocking.
 	needsExclusiveRunLock := (isBackupCmd && !isBackupListCmd && !isBackupDryRun) ||
+		(isPinCmd && !isPinList) ||
+		isUnpinCmd ||
 		(isPruneCmd && !isPruneDryRun) ||
 		isResetCmd
 	if needsExclusiveRunLock {
@@ -766,41 +783,166 @@ func main() {
 	}
 
 
-	// Offline manifest inspection commands (no server connection required).
+	// Offline manifest inspection & pin management commands (no server connection required).
+	if isPinCmd {
+		pinFS := flag.NewFlagSet("pin", flag.ExitOnError)
+		var listFlag bool
+		pinFS.BoolVar(&listFlag, "list", false, "List all pinned paths and their storage totals (offline)")
+		pinFS.BoolVar(&listFlag, "l", false, "Shorthand for --list")
+		allVersionsFlag := pinFS.Bool("all-versions", false, "Retain every historical version under the pinned path (default: keep latest pre-delete state + standard GFS)")
+		unpinAliasFlag := pinFS.Bool("unpin", false, "Remove pin from the specified path(s) (same as 'client unpin')")
+		_ = pinFS.Duration("wait-lock", effectiveWaitLock, "Maximum time to wait for an active backup.db lock (e.g. 5m, 30s)")
+		pinArgs, _ := parseSubcommandFlags(pinFS, args[1:])
+
+		ctx := context.Background()
+		if listFlag {
+			if *allVersionsFlag || *unpinAliasFlag || len(pinArgs) > 0 {
+				database.Close()
+				log.Fatalf("Usage: client pin --list (cannot combine --list with --all-versions, --unpin, or path arguments)")
+			}
+			if err := printPinnedList(ctx, database); err != nil {
+				database.Close()
+				log.Fatalf("Failed to list pinned paths: %v", err)
+			}
+			database.Close()
+			return
+		}
+
+		if len(pinArgs) == 0 {
+			database.Close()
+			log.Fatalf("Usage: client pin [--all-versions] <path> [path2 ...]  (or: client pin --list)")
+		}
+
+		if *unpinAliasFlag {
+			if *allVersionsFlag {
+				database.Close()
+				log.Fatalf("--all-versions cannot be combined with --unpin")
+			}
+			if !runUnpinPaths(ctx, database, pinArgs) {
+				exitCode = 1
+			}
+			database.Close()
+			return
+		}
+
+		hadErr := false
+		for _, raw := range pinArgs {
+			cleanPath, rErr := client.ResolvePinTargetPath(ctx, database, expandHomePath(raw))
+			if rErr != nil {
+				log.Printf("Pin failed for %s: %v", raw, rErr)
+				hadErr = true
+				continue
+			}
+			summary, updated, pErr := client.PinPath(ctx, database, cleanPath, *allVersionsFlag)
+			if pErr != nil {
+				log.Printf("Pin failed for %s: %v", raw, pErr)
+				hadErr = true
+				continue
+			}
+			action := "Pinned"
+			if updated {
+				action = "Updated pin"
+			}
+			modeStr := "latest"
+			if summary.AllVersions {
+				modeStr = "all-versions"
+			}
+			totalFiles := summary.ActiveFiles + summary.DeletedFiles
+			fmt.Printf("%s %s (mode: %s, state: %s, %d file(s), %d version(s), %s logical, %s encrypted)\n",
+				action, summary.Path, modeStr, summary.State, totalFiles, summary.PinnedVersions,
+				formatHumanBytes(uint64(max(0, summary.LogicalBytes))),
+				formatHumanBytes(uint64(max(0, summary.EncryptedBytes))))
+		}
+		if hadErr {
+			exitCode = 1
+		}
+		database.Close()
+		return
+	}
+
+	if isUnpinCmd {
+		unpinFS := flag.NewFlagSet("unpin", flag.ExitOnError)
+		_ = unpinFS.Duration("wait-lock", effectiveWaitLock, "Maximum time to wait for an active backup.db lock (e.g. 5m, 30s)")
+		unpinArgs, _ := parseSubcommandFlags(unpinFS, args[1:])
+		if len(unpinArgs) == 0 {
+			database.Close()
+			log.Fatalf("Usage: client unpin <path> [path2 ...]")
+		}
+		if !runUnpinPaths(context.Background(), database, unpinArgs) {
+			exitCode = 1
+		}
+		database.Close()
+		return
+	}
+
+	if isStatusCmd && isStatusOffline {
+		statusFS := flag.NewFlagSet("status", flag.ExitOnError)
+		_ = statusFS.Bool("offline", false, "Show local backup.db manifest and pinned storage totals without connecting to the server")
+		sArgs, _ := parseSubcommandFlags(statusFS, args[1:])
+		if len(sArgs) > 0 {
+			database.Close()
+			log.Fatalf("Usage: client status [--offline]")
+		}
+		if err := printClientManifestStatus(context.Background(), database); err != nil {
+			database.Close()
+			log.Fatalf("Failed to compute local client status: %v", err)
+		}
+		database.Close()
+		return
+	}
+
 	if isLsCmd {
 		lsCmd := flag.NewFlagSet("ls", flag.ExitOnError)
 		backupIDPtr := lsCmd.Int64("b", 0, "List files as of a specific backup ID (0 = latest)")
 		includeDeleted := lsCmd.Bool("a", false, "Include deleted files when listing latest backup")
+		onlyPinned := lsCmd.Bool("pinned", false, "Show only pinned files (includes deleted pinned files)")
 		lsArgs, _ := parseSubcommandFlags(lsCmd, args[1:])
 
 		pathPrefix := ""
 		if len(lsArgs) > 0 {
-			pathPrefix = lsArgs[0]
+			pathPrefix = expandHomePath(lsArgs[0])
 		}
 
-		entries, err := client.ListBackedUpFiles(database, context.Background(), pathPrefix, *backupIDPtr, *includeDeleted)
+		queryDeleted := *includeDeleted || *onlyPinned
+		entries, err := client.ListBackedUpFiles(database, context.Background(), pathPrefix, *backupIDPtr, queryDeleted)
 		if err != nil {
 			log.Fatalf("Failed to list backed-up files: %v", err)
 		}
+		if *onlyPinned {
+			filtered := entries[:0]
+			for _, e := range entries {
+				if e.Pinned {
+					filtered = append(filtered, e)
+				}
+			}
+			entries = filtered
+		}
 
-		if *backupIDPtr > 0 {
+		if *onlyPinned {
+			fmt.Println("=== Pinned Backed-Up Files ===")
+		} else if *backupIDPtr > 0 {
 			fmt.Printf("=== Backed-Up Files (as of Backup #%d) ===\n", *backupIDPtr)
 		} else {
 			fmt.Println("=== Backed-Up Files (Latest) ===")
 		}
-		fmt.Printf("%-8s | %-6s | %-12s | %-19s | %-7s | %s\n", "BackupID", "Vers", "Size (bytes)", "Modified", "Status", "Path")
-		fmt.Println(strings.Repeat("-", 105))
+		fmt.Printf("%-8s | %-6s | %-12s | %-19s | %-10s | %s\n", "BackupID", "Vers", "Size (bytes)", "Modified", "Status", "Path")
+		fmt.Println(strings.Repeat("-", 108))
 		for _, e := range entries {
 			statusStr := "active"
-			if e.Deleted {
+			switch {
+			case e.Deleted && e.Pinned:
+				statusStr = "del,pinned"
+			case e.Deleted:
 				statusStr = "deleted"
+			case e.Pinned:
+				statusStr = "pinned"
 			}
 			modStr := time.Unix(e.Mtime, 0).Format("2006-01-02 15:04:05")
 			displayPath := e.FullPath
 			if e.SymlinkTarget != "" {
 				displayPath = fmt.Sprintf("%s -> %s", e.FullPath, e.SymlinkTarget)
 			}
-			fmt.Printf("#%-7d | %-6d | %-12d | %-19s | %-7s | %s\n", e.BackupID, e.VersionCount, e.Size, modStr, statusStr, displayPath)
+			fmt.Printf("#%-7d | %-6d | %-12d | %-19s | %-10s | %s\n", e.BackupID, e.VersionCount, e.Size, modStr, statusStr, displayPath)
 		}
 		if len(entries) == 0 {
 			fmt.Println("No matching files found in local backup database.")
@@ -1487,9 +1629,22 @@ func main() {
 	}
 
 	if isStatusCmd {
+		statusFS := flag.NewFlagSet("status", flag.ExitOnError)
+		_ = statusFS.Bool("offline", false, "Show local backup.db manifest and pinned storage totals without connecting to the server")
+		sArgs, _ := parseSubcommandFlags(statusFS, args[1:])
+		if len(sArgs) > 0 {
+			database.Close()
+			log.Fatalf("Usage: client status [--offline]")
+		}
+
 		ctx := context.Background()
+		if err := printClientManifestStatus(ctx, database); err != nil {
+			log.Printf("Warning: failed to compute local client manifest summary: %v", err)
+		}
+
 		status, err := rpcClient.GetStatus(ctx)
 		if err != nil {
+			database.Close()
 			log.Fatalf("Failed to get server status: %v", err)
 		}
 
@@ -2649,22 +2804,27 @@ func runPrune(ctx context.Context, subArgs []string, cfg *config.ClientConfig, d
 		log.Fatalf("Prune failed: %v", err)
 	}
 
+	pinnedNote := ""
+	if res.PinnedVersions > 0 {
+		pinnedNote = fmt.Sprintf(" (%d pinned)", res.PinnedVersions)
+	}
+
 	if res.DryRun {
-		fmt.Printf("[DRY-RUN] Evaluated %d file(s): would keep %d version(s), expire %d version(s) (%d deleted file(s)), and mark %d of %d server blob(s) deleted.\n",
-			res.TotalFilesEvaluated, res.KeptVersions, res.ExpiredVersions, res.ExpiredDeletedFiles, res.OrphanBlobsToDelete, res.ServerBlobsChecked)
+		fmt.Printf("[DRY-RUN] Evaluated %d file(s): would keep %d version(s)%s, expire %d version(s) (%d deleted file(s)), and mark %d of %d server blob(s) deleted.\n",
+			res.TotalFilesEvaluated, res.KeptVersions, pinnedNote, res.ExpiredVersions, res.ExpiredDeletedFiles, res.OrphanBlobsToDelete, res.ServerBlobsChecked)
 		database.Close()
 		return
 	}
 
 	if res.ExpiredVersions == 0 && res.ExpiredDeletedFiles == 0 && res.DeletedServerBlobs == 0 {
-		fmt.Printf("Nothing to prune (%d version(s) across %d file(s) kept; %d server blob(s) in sync).\n",
-			res.KeptVersions, res.TotalFilesEvaluated, res.ServerBlobsChecked)
+		fmt.Printf("Nothing to prune (%d version(s)%s across %d file(s) kept; %d server blob(s) in sync).\n",
+			res.KeptVersions, pinnedNote, res.TotalFilesEvaluated, res.ServerBlobsChecked)
 		database.Close()
 		return
 	}
 
-	fmt.Printf("Prune complete: kept %d version(s), expired %d version(s) (%d deleted file(s)), and marked %d of %d server blob(s) for deletion.\n",
-		res.KeptVersions, res.ExpiredVersions, res.ExpiredDeletedFiles, res.DeletedServerBlobs, res.ServerBlobsChecked)
+	fmt.Printf("Prune complete: kept %d version(s)%s, expired %d version(s) (%d deleted file(s)), and marked %d of %d server blob(s) for deletion.\n",
+		res.KeptVersions, pinnedNote, res.ExpiredVersions, res.ExpiredDeletedFiles, res.DeletedServerBlobs, res.ServerBlobsChecked)
 
 	// Re-upload updated backup.db metadata bundle when local history changed.
 	if res.ExpiredVersions > 0 || res.ExpiredDeletedFiles > 0 {
@@ -2885,7 +3045,9 @@ func printTopUsage() {
 	fmt.Println("\nClient Commands (any authorized host):")
 	fmt.Println("  init [options]                  Guided first-time setup or bare-metal recovery (pass -yes for non-interactive)")
 	fmt.Println("  backup [--list] [--dry-run] [--seal] [dir...]  Back up specified/configured directories (--seal triggers immediate off-site replication)")
-	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
+	fmt.Println("  pin [--all-versions] <path...>  Protect backed-up files/dirs from prune/GC even after local deletion (use --list to inspect)")
+	fmt.Println("  unpin <path...>                 Remove pin protection so normal retention/prune resumes")
+	fmt.Println("  ls [-b backup_id] [-a] [--pinned] [path]  List backed-up files in local backup.db (offline)")
 	fmt.Println("  diff [id1 [id2]] [-m] [-q] [path]  Compare two backup snapshots in local backup.db (offline)")
 	fmt.Println("  check [--sample 5%|--read-data] Audit server blob inventory and decrypt/verify chunks in memory")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
@@ -2904,7 +3066,7 @@ func printTopUsage() {
 	fmt.Println("  keygen                          Generate a new 24-word BIP-39 recovery mnemonic and public key")
 	fmt.Println("  gen-shared-key                  Generate a random 256-bit hex key for crypto.shared_key")
 	fmt.Println("\nServer Admin Commands (requires admin_public_key in server.yaml):")
-	fmt.Println("  status                          Show server status, shard replication, and queue metrics")
+	fmt.Println("  status [--offline]              Show local client backup/pinned storage totals and server P2P swarm metrics")
 	fmt.Println("  listclients                     Show all known backup clients, status, and storage usage")
 	fmt.Println("  addclient <key> <status> [--max=GB]     Manually authorize a client by P-384 Public Key")
 	fmt.Println("  updateclient <id> <status> [--max=GB]   Update a client's status ('trusted', 'blocked') and quota")
@@ -2969,12 +3131,40 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  client backup                  # back up backup_directories from client.yaml")
 		fmt.Println("  client backup --list           # list backup history (offline)")
 		return true
+	case "pin":
+		fmt.Println("Usage: client [global options] pin [--all-versions] <path> [path2 ...]")
+		fmt.Println("       client [global options] pin --list")
+		fmt.Println("\nPin backed-up files or directories in local backup.db so 'client prune' (and auto_prune)")
+		fmt.Println("never expire them — even after they are deleted locally and keep_deleted_days has elapsed.")
+		fmt.Println("Works both before and after local deletion (any time before 'client prune' expires them).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --all-versions  Retain every historical version under the pinned path forever")
+		fmt.Println("                  (default: keep latest pre-delete state forever + standard GFS aging)")
+		fmt.Println("  --list, -l      List all pinned paths, states, file/version counts, and pinned storage (offline)")
+		fmt.Println("  --unpin         Remove pin from the specified path(s) (alias for 'client unpin')")
+		fmt.Println("  --wait-lock dur Maximum time to wait for an active backup.db lock")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client pin ~/old-project")
+		fmt.Println("  client pin --all-versions ~/tax-2025")
+		fmt.Println("  client pin --list")
+		fmt.Println("  client unpin ~/old-project")
+		return true
+	case "unpin":
+		fmt.Println("Usage: client [global options] unpin <path> [path2 ...]")
+		fmt.Println("\nRemove pin protection from one or more paths in backup.db so standard GFS")
+		fmt.Println("and keep_deleted_days retention rules apply on the next 'client prune'.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --wait-lock dur Maximum time to wait for an active backup.db lock")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client unpin ~/old-project")
+		return true
 	case "ls":
-		fmt.Println("Usage: client [global options] ls [-b backup_id] [-a] [path_prefix]")
+		fmt.Println("Usage: client [global options] ls [-b backup_id] [-a] [--pinned] [path_prefix]")
 		fmt.Println("\nList backed-up files recorded in local backup.db (offline).")
 		fmt.Println("\nOptions:")
-		fmt.Println("  -b int    List files as of a specific backup ID (0 = latest)")
-		fmt.Println("  -a        Include deleted files when listing latest backup")
+		fmt.Println("  -b int     List files as of a specific backup ID (0 = latest)")
+		fmt.Println("  -a         Include deleted files when listing latest backup")
+		fmt.Println("  --pinned   Show only pinned files (includes deleted pinned files)")
 		return true
 	case "diff":
 		fmt.Println("Usage: client [global options] diff [-m|--metadata] [-q] [-v] [backup_id1 [backup_id2]] [path_prefix]")
@@ -3070,12 +3260,17 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  --hash string  Recover a specific bundle by hash (exact or prefix from --list)")
 		return true
 	case "status":
-		fmt.Println("Usage: client [global options] status")
-		fmt.Println("\nDisplay server runtime, shard replication, and queue metrics (admin client required).")
+		fmt.Println("Usage: client [global options] status [--offline]")
+		fmt.Println("\nDisplay local backup.db manifest and pinned storage totals alongside server")
+		fmt.Println("runtime, shard replication, and queue metrics (server section requires admin client).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --offline  Show local backup.db and pinned storage totals without connecting to the server")
 		return true
 	case "prune":
 		fmt.Println("Usage: client [global options] prune [flags]")
 		fmt.Println("\nApply GFS version retention rules to backup.db and mark unreferenced blobs deleted on the server.")
+		fmt.Println("Pinned paths (see 'client pin --list') are exempt from keep_deleted_days expiration")
+		fmt.Println("(and from GFS version aging when pinned with --all-versions).")
 		fmt.Println("\nOptions (override retention: in client.yaml):")
 		fmt.Println("  --dry-run                Preview versions and server blobs to prune without deleting anything")
 		fmt.Println("  --keep-all               Keep all historical file versions (only prune orphaned server blobs)")
@@ -3160,4 +3355,112 @@ func parseSinceDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("duration must be positive")
 	}
 	return d, nil
+}
+
+func runUnpinPaths(ctx context.Context, database *sql.DB, rawPaths []string) bool {
+	allOK := true
+	for _, raw := range rawPaths {
+		cleanPath, rErr := client.ResolvePinTargetPath(ctx, database, expandHomePath(raw))
+		if rErr != nil {
+			log.Printf("Unpin failed for %s: %v", raw, rErr)
+			allOK = false
+			continue
+		}
+		removed, coveringParent, hasDeleted, uErr := client.UnpinPath(ctx, database, cleanPath)
+		if uErr != nil {
+			log.Printf("Unpin failed for %s: %v", raw, uErr)
+			allOK = false
+			continue
+		}
+		if !removed {
+			if coveringParent != "" {
+				log.Printf("Path %s is not directly pinned (it is covered by pinned parent %s).", cleanPath, coveringParent)
+			} else {
+				log.Printf("Path %s is not pinned (run 'client pin --list' to view pinned paths).", cleanPath)
+			}
+			allOK = false
+			continue
+		}
+		if hasDeleted {
+			fmt.Printf("Unpinned %s (note: deleted files under this path are now subject to keep_deleted_days on the next 'client prune').\n", cleanPath)
+		} else {
+			fmt.Printf("Unpinned %s.\n", cleanPath)
+		}
+	}
+	return allOK
+}
+
+func printPinnedList(ctx context.Context, database *sql.DB) error {
+	report, err := client.ListPinnedPaths(ctx, database)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("=== Pinned Backup Paths ===")
+	if len(report.Pins) == 0 {
+		fmt.Println("No pinned paths.")
+		fmt.Println("Tip: run 'client pin [--all-versions] <path>' to protect a file or directory from prune/GC.")
+		return nil
+	}
+
+	fmt.Printf("%-12s | %-7s | %-6s | %-6s | %-11s | %-11s | %-19s | %s\n",
+		"Mode", "State", "Files", "Vers", "Logical", "Encrypted", "Pinned At", "Path")
+	fmt.Println(strings.Repeat("-", 116))
+	for _, p := range report.Pins {
+		modeStr := "latest"
+		if p.AllVersions {
+			modeStr = "all-versions"
+		}
+		pinnedAtStr := "-"
+		if !p.PinnedAt.IsZero() {
+			pinnedAtStr = p.PinnedAt.Local().Format("2006-01-02 15:04:05")
+		}
+		totalFiles := p.ActiveFiles + p.DeletedFiles
+		fmt.Printf("%-12s | %-7s | %-6d | %-6d | %-11s | %-11s | %-19s | %s\n",
+			modeStr, p.State, totalFiles, p.PinnedVersions,
+			formatHumanBytes(uint64(max(0, p.LogicalBytes))),
+			formatHumanBytes(uint64(max(0, p.EncryptedBytes))),
+			pinnedAtStr, p.Path)
+	}
+	fmt.Println(strings.Repeat("-", 116))
+	fmt.Printf("Total Pinned: %d path(s), %d file(s), %d version(s), %s logical, %s encrypted (%d unique chunk(s))\n",
+		len(report.Pins), report.TotalFiles, report.TotalVersions,
+		formatHumanBytes(uint64(max(0, report.TotalLogicalBytes))),
+		formatHumanBytes(uint64(max(0, report.TotalEncryptedBytes))),
+		report.TotalUniqueChunks)
+	return nil
+}
+
+func printClientManifestStatus(ctx context.Context, database *sql.DB) error {
+	ms, err := client.ComputeClientManifestStatus(ctx, database)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("\n=== Client Backup & Storage Summary ===")
+	if ms.CompletedBackups > 0 {
+		latestInfo := fmt.Sprintf("#%d", ms.LatestBackupID)
+		if strings.TrimSpace(ms.LatestBackupTime) != "" {
+			latestInfo = fmt.Sprintf("#%d at %s", ms.LatestBackupID, ms.LatestBackupTime)
+		}
+		fmt.Printf("Completed Backups:             %d (latest: %s)\n", ms.CompletedBackups, latestInfo)
+	} else {
+		fmt.Printf("Completed Backups:             0\n")
+	}
+	fmt.Printf("Active Files:                  %d file(s) (%s logical)\n",
+		ms.ActiveFiles, formatHumanBytes(uint64(max(0, ms.ActiveLogicalBytes))))
+	fmt.Printf("Retained Deleted Files:        %d file(s) (%s logical)\n",
+		ms.DeletedFiles, formatHumanBytes(uint64(max(0, ms.DeletedLogicalBytes))))
+	fmt.Printf("Total Retained Storage:        %s encrypted (%d version(s), %d unique chunk(s))\n",
+		formatHumanBytes(uint64(max(0, ms.TotalEncryptedBytes))), ms.TotalRetainedVersions, ms.TotalUniqueChunks)
+	if ms.PinnedPaths > 0 {
+		fmt.Printf("Pinned Storage:                %s encrypted (%s logical across %d pinned path(s), %d file(s), %d version(s))\n",
+			formatHumanBytes(uint64(max(0, ms.PinnedEncryptedBytes))),
+			formatHumanBytes(uint64(max(0, ms.PinnedLogicalBytes))),
+			ms.PinnedPaths, ms.PinnedFiles, ms.PinnedVersions)
+	} else {
+		fmt.Printf("Pinned Storage:                0 B (0 pinned paths)\n")
+	}
+	fmt.Println("=======================================")
+	return nil
 }

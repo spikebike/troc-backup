@@ -869,13 +869,15 @@ func GetFileVersionHistory(db *sql.DB, ctx context.Context, fileID int64) ([]Ver
 
 // BackedUpFileEntry represents one file snapshot returned by `client ls`.
 type BackedUpFileEntry struct {
-	FullPath     string
-	BackupID     int64
-	Size         int64
-	Mtime        int64
-	Deleted       bool
-	VersionCount  int
-	SymlinkTarget string
+	FullPath       string
+	BackupID       int64
+	Size           int64
+	Mtime          int64
+	Deleted        bool
+	Pinned         bool
+	PinAllVersions bool
+	VersionCount   int
+	SymlinkTarget  string
 }
 
 // ListBackedUpFiles lists files present in the client SQLite manifest, filtered
@@ -946,6 +948,11 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 	}
 	defer rows.Close()
 
+	pinRules, err := LoadPinnedPaths(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+
 	var entries []BackedUpFileEntry
 	for rows.Next() {
 		var dPath, fName string
@@ -959,6 +966,9 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 			e.FullPath = "/" + fName
 		} else {
 			e.FullPath = dPath + "/" + fName
+		}
+		if len(pinRules) > 0 {
+			e.Pinned, e.PinAllVersions = matchFilePin(pinRules, e.FullPath)
 		}
 		entries = append(entries, e)
 	}

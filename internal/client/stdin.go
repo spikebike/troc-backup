@@ -111,8 +111,11 @@ func targetExistsInDB(ctx context.Context, database *sql.DB, cleanPath string, t
 			return true
 		}
 	}
-	// Also check historical (including deleted) file rows for `client history`.
+	// Also check historical (including deleted) file and directory rows for `client history` / `client restore` of pinned deleted paths.
 	if _, err := GetFileIDByPathAndName(database, ctx, dirPath, fileName); err == nil {
+		return true
+	}
+	if exists, err := manifestHasPathOrSubtree(ctx, database, cleanPath); err == nil && exists {
 		return true
 	}
 	return false

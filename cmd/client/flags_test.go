@@ -710,3 +710,90 @@ func TestBandwidthLimitPrecedenceAndCLIValidation(t *testing.T) {
 		t.Fatalf("expected invalid subcommand --limit-download error (code=%d):\n%s", code, out)
 	}
 }
+
+func TestPinUnpinListLsPinnedAndStatusOfflineCLI(t *testing.T) {
+	tmp := t.TempDir()
+	mnemonic, err := crypto.GenerateMnemonic()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic: %v", err)
+	}
+	cfgPath := filepath.Join(tmp, "client.yaml")
+	dbPath := filepath.Join(tmp, "backup.db")
+	srcDir := filepath.Join(tmp, "src")
+	archiveDir := filepath.Join(srcDir, "old-project")
+	if err := os.MkdirAll(archiveDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("live file"), 0644); err != nil {
+		t.Fatalf("write keep.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archiveDir, "report.txt"), []byte("archived report payload for pin test"), 0644); err != nil {
+		t.Fatalf("write report.txt: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("mnemonic: \""+mnemonic+"\"\n"), 0600); err != nil {
+		t.Fatalf("write client.yaml: %v", err)
+	}
+
+	// 1. Run backup #1 with -fake-upload.
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", srcDir); code != 0 {
+		t.Fatalf("backup #1 failed (code=%d):\n%s", code, out)
+	}
+
+	// 2. Delete old-project locally and run backup #2 so it's marked deleted.
+	if err := os.RemoveAll(archiveDir); err != nil {
+		t.Fatalf("RemoveAll archiveDir: %v", err)
+	}
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "-fake-upload", "backup", srcDir); code != 0 {
+		t.Fatalf("backup #2 failed (code=%d):\n%s", code, out)
+	}
+
+	// 3. Pinning a non-existent path fails cleanly.
+	if out, code := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "pin", filepath.Join(srcDir, "does-not-exist")); code == 0 || !strings.Contains(out, "not found in backup database") {
+		t.Fatalf("expected non-existent path pin error (code=%d):\n%s", code, out)
+	}
+
+	// 4. Pin deleted old-project with --all-versions.
+	pinOut, pinCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "pin", "--all-versions", archiveDir)
+	if pinCode != 0 || !strings.Contains(pinOut, "Pinned "+archiveDir) || !strings.Contains(pinOut, "mode: all-versions") || !strings.Contains(pinOut, "state: deleted") {
+		t.Fatalf("pin --all-versions failed (code=%d):\n%s", pinCode, pinOut)
+	}
+
+	// 5. `client pin --list` lists the pinned path and deduplicated Total Pinned footer.
+	listOut, listCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "pin", "--list")
+	if listCode != 0 || !strings.Contains(listOut, archiveDir) || !strings.Contains(listOut, "all-versions") || !strings.Contains(listOut, "Total Pinned: 1 path(s)") {
+		t.Fatalf("pin --list failed (code=%d):\n%s", listCode, listOut)
+	}
+
+	// 6. `client ls --pinned` shows the deleted pinned file with del,pinned status.
+	lsOut, lsCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "ls", "--pinned")
+	if lsCode != 0 || !strings.Contains(lsOut, "del,pinned") || !strings.Contains(lsOut, filepath.Join(archiveDir, "report.txt")) || strings.Contains(lsOut, "keep.txt") {
+		t.Fatalf("ls --pinned unexpected output (code=%d):\n%s", lsCode, lsOut)
+	}
+
+	// 7. `client status --offline` shows local totals including Pinned Storage.
+	stOut, stCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "status", "--offline")
+	if stCode != 0 ||
+		!strings.Contains(stOut, "=== Client Backup & Storage Summary ===") ||
+		!strings.Contains(stOut, "Completed Backups:") ||
+		!strings.Contains(stOut, "Total Retained Storage:") ||
+		!strings.Contains(stOut, "Pinned Storage:") ||
+		!strings.Contains(stOut, "1 pinned path(s)") {
+		t.Fatalf("status --offline unexpected output (code=%d):\n%s", stCode, stOut)
+	}
+
+	// 8. Unpinning a nested child reports covering parent and exits non-zero.
+	childOut, childCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "unpin", filepath.Join(archiveDir, "report.txt"))
+	if childCode == 0 || !strings.Contains(childOut, "covered by pinned parent "+archiveDir) {
+		t.Fatalf("expected covering parent message for nested unpin (code=%d):\n%s", childCode, childOut)
+	}
+
+	// 9. Unpinning archiveDir succeeds and warns about deleted files; status --offline now shows 0 pinned paths.
+	unpinOut, unpinCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "unpin", archiveDir)
+	if unpinCode != 0 || !strings.Contains(unpinOut, "Unpinned "+archiveDir) || !strings.Contains(unpinOut, "keep_deleted_days") {
+		t.Fatalf("unpin failed (code=%d):\n%s", unpinCode, unpinOut)
+	}
+	stOut2, stCode2 := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "status", "--offline")
+	if stCode2 != 0 || !strings.Contains(stOut2, "Pinned Storage:") || !strings.Contains(stOut2, "0 pinned paths") {
+		t.Fatalf("expected 0 pinned paths after unpin (code=%d):\n%s", stCode2, stOut2)
+	}
+}
