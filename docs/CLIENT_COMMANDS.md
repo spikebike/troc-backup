@@ -13,6 +13,8 @@ Options:
   -server-key string     Override expected server ECDSA P-384 public key hex
   -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
   -low-priority          Mark outgoing TCP/QUIC packets with low-priority DSCP CS1 (0x20) for Wi-Fi WMM / router SQM (overrides server.low_priority_dscp)
+  -limit-upload string   Max client upload rate (KiB/s integer or unit like 500K, 5M, 10Mbps; 0 = unlimited; overrides server.max_upload_kbps; also accepted after backup/prune)
+  -limit-download string Max client download rate (KiB/s integer or unit like 500K, 10M, 20Mbps; 0 = unlimited; overrides server.max_download_kbps; also accepted after restore/mount/check/recover)
   -v                     Verbose output: once-a-minute backup progress totals (use -vv or -v -v for per-file logging)
   -vv                    Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)
   -wait-lock duration    Maximum time to wait for an active backup/prune/reset lock on backup.db (e.g. 5m, 30s; default 0 = fail immediately)

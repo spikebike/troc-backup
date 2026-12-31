@@ -211,6 +211,8 @@ func main() {
 	serverKeyFlag := flag.String("server-key", "", "Override expected server ECDSA P-384 public key hex")
 	serverPQKeyFlag := flag.String("server-pq-key", "", "Override expected server ML-DSA-87 fingerprint hex")
 	lowPriorityFlag := flag.Bool("low-priority", false, "Mark outgoing TCP/QUIC traffic as low-priority DSCP CS1 (0x20) for Wi-Fi WMM / router SQM (overrides server.low_priority_dscp)")
+	limitUploadFlag := flag.String("limit-upload", "", "Max client upload rate (KiB/s integer or unit like 500K, 5M, 10Mbps; 0 = unlimited; overrides server.max_upload_kbps)")
+	limitDownloadFlag := flag.String("limit-download", "", "Max client download rate (KiB/s integer or unit like 500K, 10M, 20Mbps; 0 = unlimited; overrides server.max_download_kbps)")
 	var v verbosity
 	flag.Var(&v, "v", "Verbose output: print once-a-minute progress totals during backup (use -vv or -v -v for per-file logging)")
 	flag.Var(verbosityDouble{&v}, "vv", "Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)")
@@ -390,6 +392,8 @@ func main() {
 		mountFS := flag.NewFlagSet("mount", flag.ExitOnError)
 		cacheMBPtr := mountFS.Int("cache-mb", 128, "In-memory LRU cache size in MiB for decompressed chunks (0 disables retention)")
 		allowOtherPtr := mountFS.Bool("allow-other", false, "Allow other local OS users to access the mount (enables kernel default_permissions; requires user_allow_other in /etc/fuse.conf when non-root)")
+		_ = mountFS.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 5M, 10Mbps; 0 = unlimited)")
+		_ = mountFS.String("limit-download", "", "Max client download rate (KiB/s or unit like 10M, 20Mbps; 0 = unlimited)")
 		mountVerbosePtr := mountFS.Bool("v", verbose, "Verbose mount lifecycle and chunk cache logging")
 		mArgs, _ := parseSubcommandFlags(mountFS, args[1:])
 		if len(mArgs) != 1 {
@@ -433,6 +437,8 @@ func main() {
 		latestPtr := checkFS.Bool("latest", false, "Check only the latest backup snapshot")
 		readDataPtr := checkFS.Bool("read-data", false, "Download, decrypt, decompress, and verify 100% of referenced chunks")
 		samplePtr := checkFS.String("sample", "", "Download and verify a random sample percentage of chunks (e.g. 5% or 10)")
+		_ = checkFS.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 5M, 10Mbps; 0 = unlimited)")
+		_ = checkFS.String("limit-download", "", "Max client download rate (KiB/s or unit like 10M, 20Mbps; 0 = unlimited)")
 		qPtr := checkFS.Bool("q", false, "Summary counts only")
 		vPtr := checkFS.Bool("v", verbose, "List all integrity issues without truncation")
 		remArgs, _ := parseSubcommandFlags(checkFS, args[1:])
@@ -498,6 +504,8 @@ func main() {
 		backupFS.Var(&cliOnErrorHooks, "on-error-hook", "Shell command to run if pre-hook, backup, or post-hook fails (repeatable)")
 		backupFS.Var(&cliFinallyHooks, "finally-hook", "Shell command to always run at the end of backup once pre-hooks start (repeatable; e.g. cleanup)")
 		noHooksFlag := backupFS.Bool("no-hooks", false, "Skip all configured pre/post/on_error/finally backup hooks for this run")
+		_ = backupFS.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 500K, 5M, 10Mbps; 0 = unlimited)")
+		_ = backupFS.String("limit-download", "", "Max client download rate (KiB/s or unit like 500K, 10M, 20Mbps; 0 = unlimited)")
 		backupFS.Var(&v, "v", "Print once-a-minute progress totals (use -vv or -v -v for per-file logging)")
 		backupFS.Var(verbosityDouble{&v}, "vv", "Extra verbose per-file and per-batch logging (same as -v -v)")
 		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
@@ -614,12 +622,27 @@ func main() {
 		}
 	}
 
+	subLimitUpload := extractSubcommandFlagValue(args[1:], "limit-upload")
+	subLimitDownload := extractSubcommandFlagValue(args[1:], "limit-download")
+	effectiveUploadLimitBps, effectiveDownloadLimitBps, limitErr := resolveEffectiveBandwidthLimits(
+		cfg, *limitUploadFlag, *limitDownloadFlag, subLimitUpload, subLimitDownload,
+	)
+	if limitErr != nil {
+		log.Fatalf("Invalid bandwidth limit: %v", limitErr)
+	}
+
 	if verbose {
 		log.Printf("Verbose logging: ENABLED")
 		log.Printf("Fake upload: %v", *fakeUpload)
 		log.Printf("Database path: %s", actualDBPath)
 		if cfg.EffectiveLowPriorityDSCP() {
 			log.Printf("Low-priority DSCP marking: ENABLED (CS1 / 0x20)")
+		}
+		if effectiveUploadLimitBps > 0 {
+			log.Printf("Upload bandwidth limit: %s/s", formatHumanBytes(uint64(effectiveUploadLimitBps)))
+		}
+		if effectiveDownloadLimitBps > 0 {
+			log.Printf("Download bandwidth limit: %s/s", formatHumanBytes(uint64(effectiveDownloadLimitBps)))
 		}
 		if isBackupCmd && !isBackupListCmd {
 			var paths []string
@@ -1181,7 +1204,7 @@ func main() {
 		defer p2pHost.Close()
 
 		ctx := context.Background()
-		rpcClient, err = client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, cfg.Server.ExpectedServerPQKey, id.PQTLSCert, verbose, extraVerbose)
+		capnpCli, err := client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, cfg.Server.ExpectedServerPQKey, id.PQTLSCert, verbose, extraVerbose)
 		if err != nil {
 			if preBackupHooksStarted {
 				log.Printf("Failed to connect to server at %s: %v", serverAddr, err)
@@ -1197,6 +1220,10 @@ func main() {
 			}
 			log.Fatalf("Failed to connect to server at %s: %v", serverAddr, err)
 		}
+		if effectiveUploadLimitBps > 0 || effectiveDownloadLimitBps > 0 {
+			capnpCli.SetBandwidthLimits(effectiveUploadLimitBps, effectiveDownloadLimitBps)
+		}
+		rpcClient = capnpCli
 		defer rpcClient.Close()
 	}
 
@@ -1566,6 +1593,8 @@ func main() {
 		backupIDPtr := restoreCmd.Int64("b", 0, "Specify a backup ID to restore from (defaults to newest)")
 		preserveSuidPtr := restoreCmd.Bool("preserve-suid", false, "Restore setuid/setgid bits on regular files when running as non-root (root restores preserve them automatically when chown succeeds)")
 		stdoutPtr := restoreCmd.Bool("stdout", false, "Stream a single restored file directly to standard output (zero local disk writes)")
+		_ = restoreCmd.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 5M, 10Mbps; 0 = unlimited)")
+		_ = restoreCmd.String("limit-download", "", "Max client download rate (KiB/s or unit like 10M, 20Mbps; 0 = unlimited)")
 		var restoreExcludes stringSliceFlag
 		var restoreIncludes stringSliceFlag
 		restoreCmd.Var(&restoreExcludes, "exclude", "Exclude matching paths or globs from restore (repeatable; e.g. '*.iso', '**/node_modules')")
@@ -1787,6 +1816,9 @@ func main() {
 		}
 
 		uploader := client.NewUploader(dbJobChan, uploadChan, rpcClient, uploaderThreads, batchSize, *fakeUpload, extraVerbose, backupID, stats)
+		if effectiveUploadLimitBps > 0 {
+			uploader.SetUploadLimitBytesPerSec(effectiveUploadLimitBps)
+		}
 		stateManager := client.NewStateManager(database, dbJobChan, archiveChan, extraVerbose)
 
 		cryptoPool := client.NewCryptoPool(dataKey, cryptoThreads, uploadChan, archiveChan, extraVerbose, enableCompression, stats, batchSize, uploaderThreads)
@@ -2323,6 +2355,8 @@ func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, arg
 	listFlag := recFS.Bool("list", false, "List all historical recovery bundles (backup.db snapshots) available on the server, newest first")
 	versionFlag := recFS.Int("version", 1, "Recover a specific bundle version from --list (1 = newest, 2 = previous, ...)")
 	hashFlag := recFS.String("hash", "", "Recover a specific bundle by hash (exact or prefix from --list)")
+	_ = recFS.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 5M, 10Mbps; 0 = unlimited)")
+	_ = recFS.String("limit-download", "", "Max client download rate (KiB/s or unit like 10M, 20Mbps; 0 = unlimited)")
 	posArgs, _ := parseSubcommandFlags(recFS, args)
 
 	if *listFlag {
@@ -2564,6 +2598,8 @@ func runPrune(ctx context.Context, subArgs []string, cfg *config.ClientConfig, d
 	keepYearlyFlag := fs.Int("keep-yearly", -1, "Keep 1 version/year for the last N years with changes")
 	keepDeletedDaysFlag := fs.Int("keep-deleted-days", -1, "Days to retain deleted files before expiring them (0 = keep forever)")
 	_ = fs.Duration("wait-lock", 0, "Maximum time to wait for an active backup.db lock (e.g. 5m, 30s)")
+	_ = fs.String("limit-upload", "", "Max client upload rate (KiB/s or unit like 5M, 10Mbps; 0 = unlimited)")
+	_ = fs.String("limit-download", "", "Max client download rate (KiB/s or unit like 10M, 20Mbps; 0 = unlimited)")
 	_, _ = parseSubcommandFlags(fs, subArgs)
 
 	policy := client.RetentionPolicyFromConfig(cfg)
@@ -2646,6 +2682,79 @@ func runPrune(ctx context.Context, subArgs []string, cfg *config.ClientConfig, d
 		return
 	}
 	database.Close()
+}
+
+// extractSubcommandFlagValue scans subcommand args for --<name>=val, -<name>=val,
+// --<name> val, or -<name> val (stopping at "--") and returns the last value found.
+func extractSubcommandFlagValue(subArgs []string, name string) string {
+	var val string
+	single := "-" + name
+	double := "--" + name
+	singleEq := single + "="
+	doubleEq := double + "="
+	for i := 0; i < len(subArgs); i++ {
+		a := subArgs[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == single || a == double:
+			if i+1 < len(subArgs) {
+				i++
+				val = subArgs[i]
+			}
+		case strings.HasPrefix(a, doubleEq):
+			val = a[len(doubleEq):]
+		case strings.HasPrefix(a, singleEq):
+			val = a[len(singleEq):]
+		}
+	}
+	return val
+}
+
+// resolveEffectiveBandwidthLimits resolves client upload/download rate limits (bytes/sec)
+// with precedence: subcommand flag -> global flag -> client.yaml server.max_*_kbps (default 0).
+func resolveEffectiveBandwidthLimits(cfg *config.ClientConfig, globalUp, globalDown, subUp, subDown string) (int64, int64, error) {
+	var upBps, downBps int64
+	if cfg != nil {
+		if cfg.Server.MaxUploadKBPS < 0 {
+			return 0, 0, fmt.Errorf("server.max_upload_kbps (%d) cannot be negative", cfg.Server.MaxUploadKBPS)
+		}
+		if cfg.Server.MaxDownloadKBPS < 0 {
+			return 0, 0, fmt.Errorf("server.max_download_kbps (%d) cannot be negative", cfg.Server.MaxDownloadKBPS)
+		}
+		upBps = int64(cfg.Server.MaxUploadKBPS) * 1024
+		downBps = int64(cfg.Server.MaxDownloadKBPS) * 1024
+	}
+	if strings.TrimSpace(globalUp) != "" {
+		v, err := client.ParseBandwidthLimit(globalUp)
+		if err != nil {
+			return 0, 0, fmt.Errorf("--limit-upload: %w", err)
+		}
+		upBps = v
+	}
+	if strings.TrimSpace(globalDown) != "" {
+		v, err := client.ParseBandwidthLimit(globalDown)
+		if err != nil {
+			return 0, 0, fmt.Errorf("--limit-download: %w", err)
+		}
+		downBps = v
+	}
+	if strings.TrimSpace(subUp) != "" {
+		v, err := client.ParseBandwidthLimit(subUp)
+		if err != nil {
+			return 0, 0, fmt.Errorf("--limit-upload: %w", err)
+		}
+		upBps = v
+	}
+	if strings.TrimSpace(subDown) != "" {
+		v, err := client.ParseBandwidthLimit(subDown)
+		if err != nil {
+			return 0, 0, fmt.Errorf("--limit-download: %w", err)
+		}
+		downBps = v
+	}
+	return upBps, downBps, nil
 }
 
 // parseSubcommandFlags parses flags with fs even when flags appear after or
@@ -2844,6 +2953,8 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  --on-error-hook string  Shell command to run if a pre-hook, backup, or post-hook fails (repeatable)")
 		fmt.Println("  --finally-hook string   Shell command to always run at the end of backup once pre-hooks start (repeatable; e.g. cleanup)")
 		fmt.Println("  --no-hooks              Skip all configured backup hooks for this run")
+		fmt.Println("  --limit-upload string   Max upload rate (KiB/s integer or unit like 500K, 5M, 10Mbps; 0 = unlimited)")
+		fmt.Println("  --limit-download string Max download rate (KiB/s integer or unit like 500K, 10M, 20Mbps; 0 = unlimited)")
 		fmt.Println("  --list                  List all previous backup snapshots recorded in local backup.db (offline)")
 		fmt.Println("  --dry-run               Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
 		fmt.Println("                          deduplicated, and to-be-uploaded files/bytes without uploading, running hooks, or modifying backup.db")
@@ -2911,6 +3022,7 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("\nOptions:")
 		fmt.Println("  -b int             Backup ID to restore from (0 = newest)")
 		fmt.Println("  --stdout           Stream a single regular file directly to stdout (zero local disk writes; logs go to stderr)")
+		fmt.Println("  --limit-download string Max download rate (KiB/s integer or unit like 500K, 10M, 20Mbps; 0 = unlimited)")
 		fmt.Println("  --preserve-suid    Restore setuid/setgid bits on regular files when running as non-root")
 		fmt.Println("  --include string   Include only matching paths or globs (repeatable; e.g. '*.pdf', 'docs', '**/src/*.go')")
 		fmt.Println("  --exclude string   Exclude matching paths or globs (repeatable; e.g. '*.iso', '**/node_modules'; takes precedence over --include)")
@@ -2926,6 +3038,7 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("  --cache-mb int   In-memory LRU cache size in MiB for decompressed chunks (default 128; 0 disables retention)")
 		fmt.Println("  --allow-other    Allow other local OS users to access the mount (enables kernel default_permissions;")
 		fmt.Println("                   requires user_allow_other in /etc/fuse.conf when non-root)")
+		fmt.Println("  --limit-download string Max download rate (KiB/s integer or unit like 500K, 10M, 20Mbps; 0 = unlimited)")
 		fmt.Println("  -v               Log mount lifecycle and chunk cache hit/miss/download summary on unmount")
 		fmt.Println("\nExamples:")
 		fmt.Println("  mkdir -p /mnt/troc && client mount /mnt/troc")

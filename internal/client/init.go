@@ -964,6 +964,12 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 				if oldCfg.Server.LowPriorityDSCP {
 					newCfg.Server.LowPriorityDSCP = true
 				}
+				if oldCfg.Server.MaxUploadKBPS > 0 {
+					newCfg.Server.MaxUploadKBPS = oldCfg.Server.MaxUploadKBPS
+				}
+				if oldCfg.Server.MaxDownloadKBPS > 0 {
+					newCfg.Server.MaxDownloadKBPS = oldCfg.Server.MaxDownloadKBPS
+				}
 				if oldCfg.Hooks.HasAny() {
 					log.Printf("Note: Recovered client.yaml contained backup hooks which were not auto-enabled on this host; inspect them with 'client recover' before adding 'hooks:' to %s.", opts.ConfigPath)
 				}

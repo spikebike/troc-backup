@@ -25,10 +25,11 @@ type Uploader struct {
 	FakeUpload         bool
 	Verbose            bool
 	CurrentBackupID    int64
-	Stats              *BackupStats
-	MaxRetries         int           // Total attempts per offer/upload batch (default 3 when <= 0)
-	RetryBackoff       time.Duration // Initial retry backoff (default 100ms when == 0; < 0 disables sleep in tests)
-	wg                 sync.WaitGroup
+	Stats                  *BackupStats
+	MaxRetries             int           // Total attempts per offer/upload batch (default 3 when <= 0)
+	RetryBackoff           time.Duration // Initial retry backoff (default 100ms when == 0; < 0 disables sleep in tests)
+	UploadLimitBytesPerSec int64         // Optional configured upload rate limit (bytes/sec) used to scale batch timeouts
+	wg                     sync.WaitGroup
 	uploadWg           sync.WaitGroup
 	uploadPipelineChan chan pendingUpload
 	failedBatches      atomic.Int64
@@ -66,6 +67,32 @@ func (u *Uploader) FailedHashes() []string {
 // before closing DBJobChan.
 func (u *Uploader) RollbackFailedUploads() (int64, error) {
 	return rollbackFailedUploadVersions(u.DBJobChan, u.CurrentBackupID, u.FailedHashes())
+}
+
+// SetUploadLimitBytesPerSec records the active upload rate limit (bytes/sec)
+// so upload batch context timeouts scale smoothly on throttled links.
+func (u *Uploader) SetUploadLimitBytesPerSec(bytesPerSec int64) {
+	u.UploadLimitBytesPerSec = bytesPerSec
+}
+
+func (u *Uploader) uploadBatchTimeout(items []rpc.ItemData) time.Duration {
+	var totalBytes int64
+	for _, it := range items {
+		totalBytes += int64(len(it.Data))
+	}
+	floorRate := int64(32 * 1024) // 32 KiB/s conservative floor
+	if u.UploadLimitBytesPerSec > 0 {
+		workers := max(1, u.NumWorkers)
+		perWorkerFloor := max(int64(1024), u.UploadLimitBytesPerSec/int64(workers)/2)
+		if perWorkerFloor < floorRate {
+			floorRate = perWorkerFloor
+		}
+	}
+	scaled := 60*time.Second + time.Duration(totalBytes/floorRate+1)*time.Second
+	if scaled < 60*time.Second {
+		return 60 * time.Second
+	}
+	return scaled
 }
 
 func (u *Uploader) effectiveAttempts() int {
@@ -225,7 +252,7 @@ func (u *Uploader) uploadWorker(workerID int) {
 					if attempt > 0 {
 						u.sleepRetryBackoff(attempt - 1)
 					}
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+					ctx, cancel := context.WithTimeout(context.Background(), u.uploadBatchTimeout(pending.Items))
 
 					items := make([]rpc.StreamItem, 0, len(pending.Items))
 					for _, b := range pending.Items {

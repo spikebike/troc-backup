@@ -79,6 +79,38 @@ type CapnpRPCClient struct {
 	uploadBufPool    sync.Pool
 	downloadBufPool  sync.Pool
 	streamHandshakes atomic.Int64
+	uploadLimiter    *BandwidthLimiter
+	downloadLimiter  *BandwidthLimiter
+}
+
+// SetBandwidthLimits configures shared client-wide upload and download rate
+// limits (in bytes per second; 0 = unlimited) across all pooled /tbr/stream/2.0.0
+// transfers.
+func (c *CapnpRPCClient) SetBandwidthLimits(uploadBytesPerSec, downloadBytesPerSec int64) {
+	c.uploadLimiter = NewBandwidthLimiter(uploadBytesPerSec)
+	c.downloadLimiter = NewBandwidthLimiter(downloadBytesPerSec)
+}
+
+func (c *CapnpRPCClient) streamReadWriter(ctx context.Context, pqConn *tls.Conn) io.ReadWriter {
+	if c.uploadLimiter == nil && c.downloadLimiter == nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = pqConn.SetDeadline(deadline)
+		} else {
+			_ = pqConn.SetDeadline(time.Time{})
+		}
+		return pqConn
+	}
+
+	const stallTimeout = 60 * time.Second
+	refresh := func() {
+		next := time.Now().Add(stallTimeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(next) {
+			next = ctxDeadline
+		}
+		_ = pqConn.SetDeadline(next)
+	}
+	refresh()
+	return WrapStreamReadWriter(ctx, pqConn, c.uploadLimiter, c.downloadLimiter, refresh)
 }
 
 // StreamHandshakes returns the total number of PQ-TLS /tbr/stream/2.0.0
@@ -297,19 +329,15 @@ func (c *CapnpRPCClient) releaseStream(ps *persistentDataStream) {
 }
 
 func (c *CapnpRPCClient) sendUploadBatch(ctx context.Context, ps *persistentDataStream, items []rpc.StreamItem, buf []byte) (byte, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = ps.pqConn.SetDeadline(deadline)
-	} else {
-		_ = ps.pqConn.SetDeadline(time.Time{})
-	}
+	rw := c.streamReadWriter(ctx, ps.pqConn)
 
-	sender := rpc.NewStreamSender(ps.pqConn)
+	sender := rpc.NewStreamSender(rw)
 	if err := sender.SendBatchWithOptions(ctx, items, buf, rpc.BatchFlagKeepAlive); err != nil {
 		return 0, err
 	}
 
 	var ack [1]byte
-	if _, err := io.ReadFull(ps.pqConn, ack[:]); err != nil {
+	if _, err := io.ReadFull(rw, ack[:]); err != nil {
 		return 0, fmt.Errorf("failed to read server ACK: %w", err)
 	}
 	return ack[0], nil
@@ -614,13 +642,9 @@ func (c *CapnpRPCClient) downloadItemsCore(ctx context.Context, hashes []string,
 			return nil, err
 		}
 
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = ps.pqConn.SetDeadline(deadline)
-		} else {
-			_ = ps.pqConn.SetDeadline(time.Time{})
-		}
+		rw := c.streamReadWriter(ctx, ps.pqConn)
 
-		sender := rpc.NewStreamSender(ps.pqConn)
+		sender := rpc.NewStreamSender(rw)
 		if sendErr := sender.SendBatchWithOptions(ctx, reqItems, nil, rpc.BatchFlagKeepAlive); sendErr != nil {
 			ps.close()
 			if reused && attempt == 0 && ctx.Err() == nil {
@@ -634,7 +658,7 @@ func (c *CapnpRPCClient) downloadItemsCore(ctx context.Context, hashes []string,
 		var callbackErr error
 		var checksumErr error
 
-		receiver := rpc.NewStreamReceiver(ps.pqConn)
+		receiver := rpc.NewStreamReceiver(rw)
 		recvErr := receiver.ReceiveBatch(ctx, func(header rpc.StreamItemHeader, r io.Reader) error {
 			var data []byte
 			if usePooledBuf && header.Size <= uint64(len(readBuf)) {
@@ -676,7 +700,7 @@ func (c *CapnpRPCClient) downloadItemsCore(ctx context.Context, hashes []string,
 		}
 
 		var ack [1]byte
-		if _, ackErr := io.ReadFull(ps.pqConn, ack[:]); ackErr != nil {
+		if _, ackErr := io.ReadFull(rw, ack[:]); ackErr != nil {
 			ps.close()
 			if reused && attempt == 0 && !deliveredAny && ctx.Err() == nil {
 				continue

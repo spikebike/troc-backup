@@ -17,6 +17,7 @@ import (
 
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/client"
+	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/db"
 	"p2p-backup/internal/rpc"
@@ -678,5 +679,34 @@ func TestBackupStdinAndRestoreStdoutCLI(t *testing.T) {
 	histOut, histCode := runCLISubprocess(t, "-config", cfgPath, "-db", dbPath, "history", "postgres/mydb.sql")
 	if histCode != 0 || !strings.Contains(histOut, "Version History for mydb.sql") || !strings.Contains(histOut, "88") {
 		t.Fatalf("expected client history shorthand 'postgres/mydb.sql' to resolve /stdin/postgres/mydb.sql (code=%d):\n%s", histCode, histOut)
+	}
+}
+
+func TestBandwidthLimitPrecedenceAndCLIValidation(t *testing.T) {
+	cfg := &config.ClientConfig{}
+	cfg.Server.MaxUploadKBPS = 500
+	cfg.Server.MaxDownloadKBPS = 1000
+
+	// 1. Inherits from client.yaml when CLI flags omitted.
+	up, down, err := resolveEffectiveBandwidthLimits(cfg, "", "", "", "")
+	if err != nil || up != 500*1024 || down != 1000*1024 {
+		t.Fatalf("config defaults = (%d, %d, %v), want (%d, %d, nil)", up, down, err, 500*1024, 1000*1024)
+	}
+
+	// 2. Global CLI overrides client.yaml; subcommand CLI overrides global (including "0" = unlimited).
+	up, down, err = resolveEffectiveBandwidthLimits(cfg, "5M", "10Mbps", "0", "2M")
+	if err != nil || up != 0 || down != 2*1024*1024 {
+		t.Fatalf("precedence override = (%d, %d, %v), want (0, %d, nil)", up, down, err, 2*1024*1024)
+	}
+
+	// 3. Invalid units fail fast via CLI (both global and subcommand positions).
+	tmp := t.TempDir()
+	out, code := runCLISubprocess(t, "--limit-upload", "badunit", "backup", tmp)
+	if code == 0 || !strings.Contains(out, "Invalid bandwidth limit") {
+		t.Fatalf("expected invalid global --limit-upload error (code=%d):\n%s", code, out)
+	}
+	out, code = runCLISubprocess(t, "backup", "--limit-download", "-5M", tmp)
+	if code == 0 || !strings.Contains(out, "Invalid bandwidth limit") {
+		t.Fatalf("expected invalid subcommand --limit-download error (code=%d):\n%s", code, out)
 	}
 }

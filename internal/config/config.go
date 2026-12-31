@@ -39,6 +39,8 @@ type ClientConfig struct {
 		ExpectedServerPQKey string `yaml:"expected_server_pq_key"`          // 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key
 		PreferredTransport  string `yaml:"preferred_transport,omitempty"`   // Preferred transport: "tcp" (default, fastest bulk throughput) or "quic"
 		LowPriorityDSCP     bool   `yaml:"low_priority_dscp,omitempty"`     // Optional (default false): mark outgoing TCP/QUIC packets with DSCP CS1 (0x20)
+		MaxUploadKBPS       int    `yaml:"max_upload_kbps,omitempty"`       // Optional (default 0 = unlimited): max client upload bandwidth in KiB/s
+		MaxDownloadKBPS     int    `yaml:"max_download_kbps,omitempty"`     // Optional (default 0 = unlimited): max client download bandwidth in KiB/s
 	} `yaml:"server"`
 
 	Crypto struct {
